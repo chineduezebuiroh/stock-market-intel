@@ -1,0 +1,193 @@
+# Temporary, read-only SPY November 4 evidence extraction; remove after investigation.
+name: Extract SPY November 4 Immutable Evidence
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_EC2_METADATA_DISABLED: 'true'
+      AWS_MAX_ATTEMPTS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install extraction dependencies
+        run: python -m pip install boto3 pandas pyarrow
+      - name: Read fixed objects and bounded SPY versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib
+          import io
+          import json
+          import os
+          import sys
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          import boto3
+          import pandas as pd
+          from botocore.config import Config
+          from botocore.exceptions import ClientError
+
+          bucket = 'stock-intel-data-prod'
+          family = 'prod-20261104T230839Z-8494f784'
+          root = Path(os.environ['RUNNER_TEMP']) / 'spy-nov04-immutable-evidence'
+          root.mkdir(exist_ok=False)
+          client = boto3.client('s3', config=Config(connect_timeout=5, read_timeout=30))
+          fixed = {
+              'health_manifest.parquet': f'data/_health/stocks_eod_family/{family}/manifest.parquet',
+              'generation_manifest.json': f'data/snapshots/stocks/eod/generations/{family}/manifest.json',
+              'daily.parquet': f'data/snapshots/stocks/eod/generations/{family}/daily.parquet',
+          }
+          bar_key = 'data/bars/stocks_daily/SPY.parquet'
+          start = datetime(2026, 11, 4, 23, 8, 39, tzinfo=timezone.utc)
+          end = datetime(2026, 11, 27, 3, 14, 6, tzinfo=timezone.utc)
+          max_pages, page_size, max_versions = 4, 100, 40
+          max_fixed_bytes, max_version_bytes, max_total_bytes = 64 * 1024**2, 8 * 1024**2, 256 * 1024**2
+          consumed = 0
+          result = {'bucket': bucket, 'family_run_id': family, 'fixed_objects': [],
+                    'versions': {'key': bar_key, 'start_utc': start.isoformat(),
+                                 'end_utc': end.isoformat(), 'pages': 0, 'listed': [],
+                                 'delete_markers': [], 'reads': [], 'complete': False},
+                    'limits': {'max_list_pages': max_pages, 'list_page_size': page_size,
+                               'max_version_reads': max_versions, 'max_fixed_bytes': max_fixed_bytes,
+                               'max_version_bytes': max_version_bytes, 'max_total_bytes': max_total_bytes},
+                    'complete': False}
+
+          def error_code(exc):
+              # Never serialize exception text, request headers, credentials, or tokens.
+              if isinstance(exc, ClientError):
+                  code = str(exc.response.get('Error', {}).get('Code', 'ClientError'))
+                  return code if code.isalnum() else 'ClientError'
+              return type(exc).__name__
+
+          def get_object(key, filename, limit, version_id=None):
+              global consumed
+              entry = {'key': key, 'version_id_requested': version_id, 'status': 'ERROR'}
+              try:
+                  params = {'Bucket': bucket, 'Key': key}
+                  if version_id is not None:
+                      params['VersionId'] = version_id
+                  response = client.get_object(**params)
+                  body = response['Body']
+                  try:
+                      length = response['ContentLength']
+                      entry.update(content_length=length, etag=response.get('ETag'),
+                                   version_id=response.get('VersionId'),
+                                   last_modified=response['LastModified'].isoformat())
+                      if length > limit or consumed + length > max_total_bytes:
+                          entry['status'] = 'SIZE_LIMIT_EXCEEDED'
+                          return entry
+                      payload = body.read(limit + 1)
+                  finally:
+                      body.close()
+                  consumed += len(payload)
+                  if len(payload) != length or len(payload) > limit:
+                      entry['status'] = 'INCOMPLETE_READ'
+                      return entry
+                  dest = root / filename
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  dest.write_bytes(payload)  # Exact source bytes; never re-encode parquet.
+                  entry.update(status='RETRIEVED', filename=str(filename), bytes=len(payload),
+                               sha256=hashlib.sha256(payload).hexdigest())
+                  return entry
+              except Exception as exc:
+                  code = error_code(exc)
+                  entry.update(status='MISSING' if code in {'NoSuchKey', 'NoSuchVersion', '404'} else 'ERROR',
+                               error_code=code)
+                  return entry
+
+          for filename, key in fixed.items():
+              result['fixed_objects'].append(get_object(key, Path(filename), max_fixed_bytes))
+
+          listing = result['versions']
+          versions = []
+          request = {'Bucket': bucket, 'Prefix': bar_key, 'MaxKeys': page_size}
+          list_complete = False
+          try:
+              for _ in range(max_pages):
+                  page = client.list_object_versions(**request)
+                  listing['pages'] += 1
+                  for item in page.get('Versions', []):
+                      if item['Key'] == bar_key:
+                          versions.append(item)
+                          listing['listed'].append({'version_id': item['VersionId'],
+                              'last_modified': item['LastModified'].isoformat(), 'etag': item.get('ETag'),
+                              'size': item['Size'], 'is_latest': item['IsLatest']})
+                  for item in page.get('DeleteMarkers', []):
+                      if item['Key'] == bar_key:
+                          listing['delete_markers'].append({'version_id': item['VersionId'],
+                              'last_modified': item['LastModified'].isoformat(), 'is_latest': item['IsLatest']})
+                  if not page.get('IsTruncated'):
+                      list_complete = True
+                      break
+                  request['KeyMarker'] = page['NextKeyMarker']
+                  request['VersionIdMarker'] = page['NextVersionIdMarker']
+          except Exception as exc:
+              listing['error_code'] = error_code(exc)
+          listing['list_complete'] = list_complete
+          versions.sort(key=lambda v: (v['LastModified'], v['VersionId']))
+          before = [v for v in versions if v['LastModified'] < start]
+          chosen = before[-1:] + [v for v in versions if start <= v['LastModified'] <= end]
+          baseline_time = before[-1]['LastModified'] if before else start
+          listing['delete_marker_in_window'] = any(
+              baseline_time <= datetime.fromisoformat(m['last_modified']) <= end
+              for m in listing['delete_markers'])
+          listing['baseline_available'] = bool(before)
+          listing['candidate_count'] = len(chosen)
+          listing['read_limit_exceeded'] = len(chosen) > max_versions
+          if not listing['read_limit_exceeded']:
+              for index, version in enumerate(chosen):
+                  entry = get_object(bar_key, Path('versions') / f'{index:03d}.parquet',
+                                     max_version_bytes, version['VersionId'])
+                  entry['listed_last_modified'] = version['LastModified'].isoformat()
+                  if entry['status'] == 'RETRIEVED':
+                      try:
+                          frame = pd.read_parquet(io.BytesIO((root / entry['filename']).read_bytes()))
+                          dates = pd.to_datetime(frame.index, errors='coerce')
+                          rows = frame.loc[dates.date == start.date()]
+                          entry['target_row_count'] = len(rows)
+                          if len(rows) == 1:
+                              row = rows.iloc[0]
+                              entry['target_values'] = {
+                                  field: None if field not in row or pd.isna(row[field]) else float(row[field])
+                                  for field in ('open', 'high', 'low', 'close', 'volume', 'exh_abs_pa_current_bar')}
+                          else:
+                              entry['inspection_status'] = 'TARGET_ROW_NOT_UNIQUE'
+                      except Exception as exc:
+                          entry['inspection_status'] = 'UNREADABLE_PARQUET'
+                          entry['inspection_error_code'] = error_code(exc)
+                  listing['reads'].append(entry)
+          listing['complete'] = (list_complete and bool(before) and bool(chosen)
+                                 and not listing['read_limit_exceeded']
+                                 and not listing['delete_marker_in_window']
+                                 and all(v['status'] == 'RETRIEVED' and v.get('target_row_count') == 1
+                                         and 'inspection_status' not in v for v in listing['reads']))
+          result['complete'] = all(v['status'] == 'RETRIEVED' for v in result['fixed_objects']) and listing['complete']
+          result['bytes_read'] = consumed
+          (root / 'inventory.json').write_text(json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + '\n')
+          print(json.dumps({'fixed_statuses': [v['status'] for v in result['fixed_objects']],
+                            'versions_complete': listing['complete'], 'list_pages': listing['pages'],
+                            'candidate_count': listing['candidate_count'], 'complete': result['complete']}))
+          sys.exit(0 if result['complete'] else 1)
+          PY
+      - name: Upload source bytes and evidence inventory
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: spy-nov04-immutable-evidence-${{ github.run_id }}
+          path: ${{ runner.temp }}/spy-nov04-immutable-evidence/
+          if-no-files-found: error
+          retention-days: 7
