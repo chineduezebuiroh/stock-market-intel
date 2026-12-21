@@ -60,7 +60,7 @@ def telegram_chat_id_for_route(route: str | None = None) -> str:
 
 
 def send_telegram_message(text: str, *, chat_id: str | None = None,
-                          parse_mode: str | None = "Markdown") -> None:
+                          parse_mode: str | None = "Markdown") -> int:
     token = _env("TELEGRAM_BOT_TOKEN")
     chat_id = chat_id or _env("TELEGRAM_CHAT_ID")
 
@@ -78,8 +78,24 @@ def send_telegram_message(text: str, *, chat_id: str | None = None,
         r = requests.post(url, data=payload, timeout=20)
     except requests.exceptions.RequestException as exc:
         raise TelegramDeliveryError(type(exc).__name__) from None
+    try:
+        body = r.json()
+    except (ValueError, AttributeError):
+        body = None
     if not r.ok:
-        raise TelegramDeliveryError("HTTPError", r.status_code)
+        category = "HTTPError"
+        description = body.get("description", "") if isinstance(body, dict) else ""
+        if r.status_code == 400 and isinstance(description, str):
+            if "message is too long" in description.lower():
+                category = "MessageTooLong"
+            elif "parse entities" in description.lower():
+                category = "EntityParseError"
+        raise TelegramDeliveryError(category, r.status_code)
+    result = body.get("result") if isinstance(body, dict) and body.get("ok") is True else None
+    message_id = result.get("message_id") if isinstance(result, dict) else None
+    if isinstance(message_id, bool) or not isinstance(message_id, int) or message_id <= 0:
+        raise TelegramDeliveryError("InvalidResponse")
+    return message_id
 
 
 def report_delivery_warning(job: str, kind: str, category: str,
@@ -107,7 +123,8 @@ def _attempt_path(job: str, kind: str, identity: str) -> Path:
 
 
 def _attempt_path_for_digest(job: str, kind: str, digest: str) -> Path:
-    allowed = {("stocks_intraday_4h", "repair_telemetry"),
+    allowed = {("stocks_eod", "combo_signal"),
+               ("stocks_intraday_4h", "repair_telemetry"),
                ("stocks_intraday_4h", "combo_signal"),
                ("futures_intraday_4h", "combo_signal")}
     if (job, kind) not in allowed or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
@@ -143,13 +160,14 @@ def _transition_attempt(path: Path, record: dict, revision: str, state: str, **e
     return new_revision
 
 
-def _confirm_4h_attempt(job: str, kind: str, identity: str, attempt_id: str) -> None:
+def _confirm_4h_attempt(job: str, kind: str, identity: str, attempt_id: str,
+                        message_id: int | None = None) -> None:
     path = _attempt_path(job, kind, identity)
     try:
         record, revision = _attempt_read(path)
         if not record or record.get("attempt_id") != attempt_id or record.get("state") != "POST_STARTED":
             raise ValueError("Attempt changed before confirmation")
-        _transition_attempt(path, record, revision, "CONFIRMED")
+        _transition_attempt(path, record, revision, "CONFIRMED", message_id=message_id)
     except Exception as exc:
         report_delivery_warning(job, kind, "AttemptStore" + type(exc).__name__, None,
                                 "PENDING", "DELIVERY_CONFIRMED_RECORD_UNCERTAIN",
@@ -157,12 +175,15 @@ def _confirm_4h_attempt(job: str, kind: str, identity: str, attempt_id: str) -> 
 
 
 def send_4h_tracked(text: str, *, job: str, kind: str, identity: str,
-                    chat_id: str | None = None, defer_confirmation: bool = False) -> str | None:
+                    chat_id: str | None = None, defer_confirmation: bool = False,
+                    parse_mode: str | None = "Markdown", suppress_confirmed: bool = False) -> str | None:
     """Write an intent and POST_STARTED using CAS; never automatically retry unresolved sends."""
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     path = _attempt_path_for_digest(job, kind, digest)
     try:
         previous, revision = _attempt_read(path)
+        if previous and previous.get("state") == "CONFIRMED" and suppress_confirmed:
+            return previous["attempt_id"]
         if previous and previous.get("state") != "CONFIRMED":
             report_delivery_warning(job, kind, "UnresolvedPreviousAttempt", previous.get("http_status"),
                                     "PENDING", previous.get("state", "DELIVERY_UNCONFIRMED"),
@@ -182,7 +203,7 @@ def send_4h_tracked(text: str, *, job: str, kind: str, identity: str,
                                 "PENDING", "NOT_ATTEMPTED", digest=digest)
         return None
     try:
-        send_telegram_message(text, chat_id=chat_id)
+        message_id = send_telegram_message(text, chat_id=chat_id, parse_mode=parse_mode)
     except TelegramDeliveryError as exc:
         exc.digest, exc.attempt_id, exc.revision = digest, record["attempt_id"], revision
         try:
@@ -194,7 +215,7 @@ def send_4h_tracked(text: str, *, job: str, kind: str, identity: str,
                                     attempt_id=record["attempt_id"], revision=revision)
         raise
     if not defer_confirmation:
-        _confirm_4h_attempt(job, kind, identity, record["attempt_id"])
+        _confirm_4h_attempt(job, kind, identity, record["attempt_id"], message_id)
     return record["attempt_id"]
 
 
@@ -430,6 +451,38 @@ def format_signal_message(
     return "\n".join(lines).strip()
 
 
+def format_eod_signal_messages(*, combo_name: str, asof: str, rows: list[SignalRow]) -> list[str]:
+    """Plain text avoids entity parsing; bound UTF-16 units and retain every row."""
+    lines = [f"Signals — {combo_name}", f"As-of: {asof}", ""]
+    for sig in ("long", "short", "watch", "anti"):
+        selected = sorted((r for r in rows if r.signal == sig), key=lambda r: r.symbol.upper())
+        if not selected:
+            continue
+        lines.append(f"{sig.upper()} ({len(selected)})")
+        for r in selected:
+            side = f" ({r.side})" if r.side and r.side.lower() != "none" else ""
+            score = ""
+            if r.long_score is not None or r.short_score is not None:
+                ls = "NA" if r.long_score is None else f"{r.long_score:g}"
+                ss = "NA" if r.short_score is None else f"{r.short_score:g}"
+                score = f" LS:{ls} SS:{ss}"
+            lines.append(f"- {r.symbol}{side}{score}")
+        lines.append("")
+    # 3800 UTF-16 units is conservative under either code point or UTF-16 accounting.
+    text = "\n".join(lines).strip()
+    chunks, chunk, units = [], [], 0
+    for char in text:
+        n = 2 if ord(char) > 0xffff else 1
+        if units + n > 3800:
+            chunks.append("".join(chunk))
+            chunk, units = [], 0
+        chunk.append(char)
+        units += n
+    if chunk:
+        chunks.append("".join(chunk))
+    return chunks
+
+
 def notify_combo_signals(
     combo_name: str,
     *,
@@ -473,6 +526,18 @@ def notify_combo_signals(
             print(f"[NOTIFY] unchanged signals for {combo_name}; suppressing alert")
             return
 
+    if route == "stocks_eod" and not tracked_4h_job:
+        messages = format_eod_signal_messages(combo_name=combo_name, asof=asof, rows=rows)
+        for index, message in enumerate(messages):
+            identity = json.dumps([combo_name, asof, fp, index, len(messages)], separators=(",", ":"))
+            attempt = send_4h_tracked(message, job="stocks_eod", kind="combo_signal",
+                identity=identity, chat_id=telegram_chat_id_for_route(route),
+                parse_mode=None, suppress_confirmed=True)
+            if not attempt:
+                return
+        save_alert_fingerprint(key, fp, meta={"combo": combo_name, "asof": asof})
+        print(f"[NOTIFY] sent alert for {combo_name} (signals={len(rows)}, parts={len(messages)})")
+        return
     msg = format_signal_message(combo_name=combo_name, asof=asof, rows=rows)
     if tracked_4h_job:
         attempt_id = send_4h_tracked(msg, job=tracked_4h_job, kind="combo_signal",

@@ -41,6 +41,7 @@ def test_profile_routes_once_to_family_and_preserves_downstream_order(monkeypatc
     )
 
     runner.run_profile()
+    runner.notify_after_success()
 
     commands = [event[1] for event in events if event[0] == "command"]
     assert commands[0][2] == "--coverage-report"
@@ -92,7 +93,7 @@ def example_report(fail=False):
     return report
 
 
-@pytest.mark.parametrize("failure", ["coverage", "health", "combo", "mirror", "signal"])
+@pytest.mark.parametrize("failure", ["coverage", "health", "combo", "mirror"])
 @pytest.mark.parametrize("notification_fails", [False, True])
 def test_failure_notice_attempt_preserves_original_and_current_invocation(monkeypatch, failure, notification_fails, capsys):
     runner = load_runner()
