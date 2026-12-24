@@ -25,3 +25,13 @@ uncertain, confirmed-but-record-uncertain and not-attempted parts. A category
 of `FingerprintStoreFailed` means all parts were confirmed but the legacy
 fingerprint could not be saved. Review the workflow log or step summary for
 partial delivery rather than rerunning ingestion.
+
+EOD part identity includes the exact formatted part and resolved destination,
+along with its existing combo, date, fingerprint and position. Only a digest is
+stored in the attempt record and object name; neither the message nor chat ID
+is stored there. A repeated identical part is suppressed after confirmation or
+uncertain delivery. A changed payload or destination is a distinct attempt:
+if an earlier delivery is uncertain, that distinct attempt may overlap signals
+already received and needs operational judgment. Identity digests are not a
+substitute for S3 access controls. This changes the attempt identity version;
+records made by the pre-deployment draft cannot suppress the new identities.

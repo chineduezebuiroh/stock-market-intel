@@ -597,7 +597,7 @@ def notify_combo_signals(
     fp = _fingerprint(rows)
 
     key = alert_key or f"{combo_name}"
-    if only_if_changed:
+    if only_if_changed and not (route == "stocks_eod" and not tracked_4h_job):
         prev = load_alert_fingerprint(key)
         if prev == fp:
             print(f"[NOTIFY] unchanged signals for {combo_name}; suppressing alert")
@@ -614,9 +614,12 @@ def notify_combo_signals(
             return
         category = None
         for index, message in enumerate(messages):
-            identity = json.dumps([combo_name, asof, fp, index, len(messages)], separators=(",", ":"))
             try:
-                result = send_eod_part(message, identity=identity, chat_id=telegram_chat_id_for_route(route))
+                destination = telegram_chat_id_for_route(route)
+                # The attempt store persists only the hash of this identity, not its contents.
+                identity = json.dumps(["eod-part-v2", combo_name, asof, fp, index,
+                                       len(messages), message, destination], separators=(",", ":"))
+                result = send_eod_part(message, identity=identity, chat_id=destination)
             except Exception as exc:
                 result = EODPartResult("NOT_ATTEMPTED", type(exc).__name__)
             counts[result.outcome] += 1

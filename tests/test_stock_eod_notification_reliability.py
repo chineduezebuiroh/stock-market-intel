@@ -223,3 +223,118 @@ def test_unexpected_transport_error_is_uncertain_and_not_resent(monkeypatch, att
     assert notify.send_eod_part('x', identity='id', chat_id='x').outcome == 'DELIVERY_UNCERTAIN'
     assert notify.send_eod_part('x', identity='id', chat_id='x').outcome == 'DELIVERY_UNCERTAIN'
     assert len(calls) == 1
+
+
+@pytest.fixture(params=[False, True], ids=["unconditional", "change-filter"])
+def eod_identity_context(monkeypatch, tmp_path, request):
+    monkeypatch.setattr(notify, 'DATA', tmp_path)
+    monkeypatch.setenv('TELEGRAM_CHAT_ID_STOCKS_EOD', 'private-recipient-a')
+    monkeypatch.setenv('TELEGRAM_CHAT_ID', 'private-default')
+    events = []
+    monkeypatch.setattr(notify, 'send_telegram_message', lambda text, **kw: events.append((text, kw['chat_id'])) or 42)
+    def write(score):
+        pd.DataFrame([{'symbol': 'PRIVATE-TICKER', 'signal': 'long', 'mtf_long_score': score,
+                       'lower_date': '2026-12-18'}]).to_parquet(tmp_path / 'combo_demo.parquet')
+    def run():
+        notify.notify_combo_signals('demo', only_if_changed=request.param, route='stocks_eod')
+    write(1.0)
+    return write, run, events
+
+
+def test_eod_same_signals_changed_score_is_new_payload(eod_identity_context):
+    write, run, events = eod_identity_context
+    run()
+    write(2.0)
+    run()
+    assert len(events) == 2 and 'LS:1' in events[0][0] and 'LS:2' in events[1][0]
+
+
+def test_eod_recipient_change_is_new_destination(eod_identity_context, monkeypatch):
+    _, run, events = eod_identity_context
+    run()
+    monkeypatch.setenv('TELEGRAM_CHAT_ID_STOCKS_EOD', 'private-recipient-b')
+    run()
+    assert [dest for _, dest in events] == ['private-recipient-a', 'private-recipient-b']
+
+
+def test_eod_format_change_is_new_payload(eod_identity_context, monkeypatch):
+    _, run, events = eod_identity_context
+    run()
+    original = notify.format_eod_signal_messages
+    monkeypatch.setattr(notify, 'format_eod_signal_messages', lambda **kw: [part + '\nUpdated formatting' for part in original(**kw)])
+    run()
+    assert len(events) == 2 and events[1][0].endswith('Updated formatting')
+
+
+def test_eod_identical_confirmed_is_suppressed_and_stores_no_payload(eod_identity_context, tmp_path, capsys):
+    _, run, events = eod_identity_context
+    run()
+    run()
+    assert len(events) == 1
+    assert '"PREVIOUSLY_CONFIRMED": 1' in capsys.readouterr().out
+    for path in tmp_path.rglob('*.json'):
+        assert 'private-recipient-a' not in path.read_text()
+        assert 'PRIVATE-TICKER' not in path.read_text()
+        assert 'private-recipient-a' not in str(path)
+
+
+def test_eod_identical_uncertain_is_never_automatically_retried(eod_identity_context, monkeypatch, capsys):
+    _, run, events = eod_identity_context
+    def fail(text, **kw):
+        events.append((text, kw['chat_id']))
+        raise notify.TelegramDeliveryError('ReadTimeout')
+    monkeypatch.setattr(notify, 'send_telegram_message', fail)
+    run()
+    run()
+    assert len(events) == 1
+    assert '"DELIVERY_UNCERTAIN": 1' in capsys.readouterr().out
+
+
+def test_eod_multipart_recovery_preserves_confirmed_and_unattempted_parts(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(notify, 'DATA', tmp_path)
+    monkeypatch.setenv('TELEGRAM_CHAT_ID_STOCKS_EOD', 'private-recipient-a')
+    df = pd.DataFrame([{'symbol': f'S{i}', 'signal': 'long', 'lower_date': '2026-12-18'} for i in range(1500)])
+    df.to_parquet(tmp_path / 'combo_demo.parquet')
+    messages = notify.format_eod_signal_messages(combo_name='demo', asof=notify._pick_asof(df), rows=notify.extract_signals_from_combo(df))
+    assert len(messages) >= 3
+    events = []
+    def send(text, **kw):
+        events.append(text)
+        if len(events) == 2:
+            raise notify.TelegramDeliveryError('HTTPError', 400)
+        return 42
+    monkeypatch.setattr(notify, 'send_telegram_message', send)
+    def run():
+        notify.notify_combo_signals('demo', only_if_changed=False, route='stocks_eod')
+    run()
+    run()
+    assert events == messages[:2]
+    output = capsys.readouterr().out
+    assert '"PREVIOUSLY_CONFIRMED": 1' in output and '"HTTP_REJECTED": 1' in output
+    assert f'"NOT_ATTEMPTED": {len(messages) - 2}' in output
+
+
+def test_eod_multipart_recovery_after_store_failure_before_post(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(notify, 'DATA', tmp_path)
+    monkeypatch.setenv('TELEGRAM_CHAT_ID_STOCKS_EOD', 'private-recipient-a')
+    df = pd.DataFrame([{'symbol': f'S{i}', 'signal': 'long', 'lower_date': '2026-12-18'} for i in range(1500)])
+    df.to_parquet(tmp_path / 'combo_demo.parquet')
+    messages = notify.format_eod_signal_messages(combo_name='demo', asof=notify._pick_asof(df), rows=notify.extract_signals_from_combo(df))
+    assert len(messages) >= 3
+    posts = []
+    monkeypatch.setattr(notify, 'send_telegram_message', lambda text, **kw: posts.append(text) or 42)
+    original_write = notify._attempt_write
+    failed = []
+    def write(path, record, revision):
+        if revision is None and len(posts) == 1 and not failed:
+            failed.append(True)
+            raise OSError('store unavailable')
+        return original_write(path, record, revision)
+    monkeypatch.setattr(notify, '_attempt_write', write)
+    def run():
+        notify.notify_combo_signals('demo', only_if_changed=False, route='stocks_eod')
+    run()
+    assert posts == messages[:1]
+    run()
+    assert posts == messages
+    assert '"PREVIOUSLY_CONFIRMED": 1' in capsys.readouterr().out
