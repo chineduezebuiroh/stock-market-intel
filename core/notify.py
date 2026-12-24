@@ -60,7 +60,7 @@ def telegram_chat_id_for_route(route: str | None = None) -> str:
 
 
 def send_telegram_message(text: str, *, chat_id: str | None = None,
-                          parse_mode: str | None = "Markdown") -> None:
+                          parse_mode: str | None = "Markdown") -> int:
     token = _env("TELEGRAM_BOT_TOKEN")
     chat_id = chat_id or _env("TELEGRAM_CHAT_ID")
 
@@ -78,8 +78,24 @@ def send_telegram_message(text: str, *, chat_id: str | None = None,
         r = requests.post(url, data=payload, timeout=20)
     except requests.exceptions.RequestException as exc:
         raise TelegramDeliveryError(type(exc).__name__) from None
+    try:
+        body = r.json()
+    except (ValueError, AttributeError):
+        body = None
     if not r.ok:
-        raise TelegramDeliveryError("HTTPError", r.status_code)
+        category = "HTTPError"
+        description = body.get("description", "") if isinstance(body, dict) else ""
+        if r.status_code == 400 and isinstance(description, str):
+            if "message is too long" in description.lower():
+                category = "MessageTooLong"
+            elif "parse entities" in description.lower():
+                category = "EntityParseError"
+        raise TelegramDeliveryError(category, r.status_code)
+    result = body.get("result") if isinstance(body, dict) and body.get("ok") is True else None
+    message_id = result.get("message_id") if isinstance(result, dict) else None
+    if isinstance(message_id, bool) or not isinstance(message_id, int) or message_id <= 0:
+        raise TelegramDeliveryError("InvalidResponse")
+    return message_id
 
 
 def report_delivery_warning(job: str, kind: str, category: str,
@@ -107,7 +123,8 @@ def _attempt_path(job: str, kind: str, identity: str) -> Path:
 
 
 def _attempt_path_for_digest(job: str, kind: str, digest: str) -> Path:
-    allowed = {("stocks_intraday_4h", "repair_telemetry"),
+    allowed = {("stocks_eod", "combo_signal"),
+               ("stocks_intraday_4h", "repair_telemetry"),
                ("stocks_intraday_4h", "combo_signal"),
                ("futures_intraday_4h", "combo_signal")}
     if (job, kind) not in allowed or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
@@ -430,6 +447,119 @@ def format_signal_message(
     return "\n".join(lines).strip()
 
 
+def _utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _eod_field(value: str) -> str:
+    # Keep each record on one line, including pathological input values.
+    return str(value).replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
+
+
+def format_eod_signal_messages(*, combo_name: str, asof: str, rows: list[SignalRow]) -> list[str]:
+    """Build independently identifiable, complete-line plain-text parts."""
+    limit = 3800
+    digits = len(str(max(1, len(rows))))
+    groups = []
+    for signal in ("long", "short", "watch", "anti"):
+        selected = sorted((r for r in rows if r.signal == signal), key=lambda r: r.symbol.upper())
+        if not selected:
+            continue
+        header = (f"Signals — {_eod_field(combo_name)}\nAs-of: {_eod_field(asof)}\n"
+                  f"Category: {signal.upper()} ({len(selected)})\n"
+                  f"Part {'9' * digits}/{'9' * digits}\n")
+        room = limit - _utf16_length(header)
+        batch, size = [], 0
+        for row in selected:
+            side = f" ({_eod_field(row.side)})" if row.side and row.side.lower() != "none" else ""
+            scores = ""
+            if row.long_score is not None or row.short_score is not None:
+                ls = "NA" if row.long_score is None else f"{row.long_score:g}"
+                ss = "NA" if row.short_score is None else f"{row.short_score:g}"
+                scores = f" LS:{ls} SS:{ss}"
+            line = f"- {_eod_field(row.symbol)}{side}{scores}"
+            needed = _utf16_length(line) + (1 if batch else 0)
+            if _utf16_length(line) > room:
+                raise ValueError("EOD signal row exceeds message limit")
+            if size + needed > room:
+                groups.append((signal, len(selected), batch))
+                batch, size, needed = [], 0, _utf16_length(line)
+            batch.append(line)
+            size += needed
+        groups.append((signal, len(selected), batch))
+    total = len(groups)
+    return [f"Signals — {_eod_field(combo_name)}\nAs-of: {_eod_field(asof)}\n"
+            f"Category: {signal.upper()} ({count})\nPart {i}/{total}\n" + "\n".join(batch)
+            for i, (signal, count, batch) in enumerate(groups, 1)]
+
+
+@dataclass(frozen=True)
+class EODPartResult:
+    outcome: str
+    category: str | None = None
+    http_status: int | None = None
+
+
+def send_eod_part(text: str, *, identity: str, chat_id: str) -> EODPartResult:
+    """A part is posted at most once unless an operator reconciles its record."""
+    job, kind = "stocks_eod", "combo_signal"
+    path = _attempt_path(job, kind, identity)
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    try:
+        previous, revision = _attempt_read(path)
+        if previous:
+            state = previous["state"]
+            if state == "CONFIRMED":
+                return EODPartResult("PREVIOUSLY_CONFIRMED")
+            if state == "HTTP_REJECTED":
+                return EODPartResult("HTTP_REJECTED", previous.get("category"), previous.get("http_status"))
+            if state == "INTENT_RECORDED":
+                return EODPartResult("NOT_ATTEMPTED", "UnresolvedIntent")
+            return EODPartResult("DELIVERY_UNCERTAIN", "UnresolvedAttempt")
+        now = datetime.now(timezone.utc).isoformat()
+        record = {"schema": 1, "job": job, "notification_type": kind, "identity_digest": digest,
+                  "attempt_id": uuid.uuid4().hex, "created_at": now, "updated_at": now,
+                  "state": "INTENT_RECORDED", "category": None, "http_status": None}
+        revision = _attempt_write(path, record, None)
+        revision = _transition_attempt(path, record, revision, "POST_STARTED")
+    except Exception as exc:
+        return EODPartResult("NOT_ATTEMPTED", "AttemptStore" + type(exc).__name__)
+    try:
+        message_id = send_telegram_message(text, chat_id=chat_id, parse_mode=None)
+    except TelegramDeliveryError as exc:
+        try:
+            _transition_attempt(path, record, revision, exc.outcome,
+                                category=exc.category, http_status=exc.status)
+        except Exception:
+            # The durable POST_STARTED state suppresses a future automatic send.
+            return EODPartResult("HTTP_REJECTED" if exc.outcome == "HTTP_REJECTED" else "DELIVERY_UNCERTAIN",
+                                 "AttemptStoreUpdateFailed", exc.status)
+        return EODPartResult("HTTP_REJECTED" if exc.outcome == "HTTP_REJECTED" else "DELIVERY_UNCERTAIN",
+                             exc.category, exc.status)
+    except Exception as exc:
+        # The transport may have posted before an unexpected exception.
+        return EODPartResult("DELIVERY_UNCERTAIN", type(exc).__name__)
+    try:
+        _transition_attempt(path, record, revision, "CONFIRMED", message_id=message_id)
+    except Exception:
+        return EODPartResult("DELIVERY_CONFIRMED_RECORD_UNCERTAIN", "AttemptStoreUpdateFailed")
+    return EODPartResult("NEWLY_SENT")
+
+
+def _report_eod_disposition(combo_name: str, counts: dict[str, int], *, category: str | None = None) -> None:
+    record = {"job": "stocks_eod", "notification": combo_name, "data_health": "SUCCESS",
+              "parts": counts, "category": category}
+    line = json.dumps(record, sort_keys=True)
+    print(f"[NOTIFICATION_DISPOSITION] {line}")
+    summary = os.getenv("GITHUB_STEP_SUMMARY")
+    if summary:
+        try:
+            with open(summary, "a", encoding="utf-8") as stream:
+                stream.write(f"\nNotification disposition: `{line}`\n")
+        except OSError:
+            print("[NOTIFICATION_DIAGNOSTIC_WARNING] summary_write_failed")
+
+
 def notify_combo_signals(
     combo_name: str,
     *,
@@ -467,12 +597,43 @@ def notify_combo_signals(
     fp = _fingerprint(rows)
 
     key = alert_key or f"{combo_name}"
-    if only_if_changed:
+    if only_if_changed and not (route == "stocks_eod" and not tracked_4h_job):
         prev = load_alert_fingerprint(key)
         if prev == fp:
             print(f"[NOTIFY] unchanged signals for {combo_name}; suppressing alert")
             return
 
+    if route == "stocks_eod" and not tracked_4h_job:
+        counts = {name: 0 for name in ("NEWLY_SENT", "PREVIOUSLY_CONFIRMED", "HTTP_REJECTED",
+                  "DELIVERY_UNCERTAIN", "DELIVERY_CONFIRMED_RECORD_UNCERTAIN", "NOT_ATTEMPTED")}
+        try:
+            messages = format_eod_signal_messages(combo_name=combo_name, asof=asof, rows=rows)
+        except ValueError:
+            counts["NOT_ATTEMPTED"] = 1
+            _report_eod_disposition(combo_name, counts, category="InvalidOrOversizedRow")
+            return
+        category = None
+        for index, message in enumerate(messages):
+            try:
+                destination = telegram_chat_id_for_route(route)
+                # The attempt store persists only the hash of this identity, not its contents.
+                identity = json.dumps(["eod-part-v2", combo_name, asof, fp, index,
+                                       len(messages), message, destination], separators=(",", ":"))
+                result = send_eod_part(message, identity=identity, chat_id=destination)
+            except Exception as exc:
+                result = EODPartResult("NOT_ATTEMPTED", type(exc).__name__)
+            counts[result.outcome] += 1
+            if result.outcome not in {"NEWLY_SENT", "PREVIOUSLY_CONFIRMED"}:
+                counts["NOT_ATTEMPTED"] += len(messages) - index - 1
+                category = result.category
+                break
+        if counts["NEWLY_SENT"] + counts["PREVIOUSLY_CONFIRMED"] == len(messages):
+            try:
+                save_alert_fingerprint(key, fp, meta={"combo": combo_name, "asof": asof})
+            except Exception:
+                category = "FingerprintStoreFailed"
+        _report_eod_disposition(combo_name, counts, category=category)
+        return
     msg = format_signal_message(combo_name=combo_name, asof=asof, rows=rows)
     if tracked_4h_job:
         attempt_id = send_4h_tracked(msg, job=tracked_4h_job, kind="combo_signal",
