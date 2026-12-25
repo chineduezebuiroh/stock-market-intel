@@ -26,6 +26,26 @@ The STS identity is reported only as an SHA-256 fingerprint of the principal
 ARN. Logs contain no credential values, ARN, response bodies, signal data, or
 chat IDs.
 
+The preflight's initial GET and PR #64's `core.storage.read_bytes_with_revision`
+use the same missing-object rule: only S3 error codes `NoSuchKey`, `NotFound`,
+or `404` are treated as missing. An `AccessDenied`/403 response is not treated
+as a missing object. When the key does not exist, S3 generally returns 404 if
+the caller has effective `s3:ListBucket` permission on the bucket and 403 if it
+does not. Therefore a principal that can GET existing objects and conditionally
+PUT but cannot receive a missing-object 404 cannot use the new-attempt path:
+the preflight stops before writing, and the production sender reports an attempt
+store failure and does not post the notification. A 403 is not proof that the
+key is absent or that `ListBucket` is the sole missing permission.
+
+The operator must verify effective `s3:ListBucket` permission for the bucket in
+the actual GET authorization context, together with the required object and
+applicable KMS permissions. A policy conditioned on `s3:prefix` should not be
+assumed sufficient merely because it permits a `ListBucket` request: condition
+keys available for an object GET authorization must also match. Confirm the
+actual missing-object response with this preflight and review IAM, bucket and
+KMS policies rather than broadening access automatically. See the AWS
+[GetObject permissions documentation](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html).
+
 `ACCESS_DENIED` alone does not establish whether IAM, bucket policy, KMS key
 policy, or missing `ListBucket` permission caused the failure. An explicit KMS
 error is categorized as `KMS_ERROR`. The reported encryption algorithm is

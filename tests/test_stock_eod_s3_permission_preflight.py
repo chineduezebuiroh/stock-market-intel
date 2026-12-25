@@ -138,3 +138,43 @@ def test_main_missing_configured_credentials_never_calls_aws(monkeypatch, capsys
     monkeypatch.setattr(module.boto3, 'client', lambda *a, **kw: (_ for _ in ()).throw(AssertionError('called AWS')))
     assert module.main() == 1
     assert 'MISSING_CONFIGURED_CREDENTIALS' in capsys.readouterr().out
+
+
+def test_missing_object_get_classification_matches_production_storage(monkeypatch, tmp_path):
+    """The preflight must agree with the PR #64 new-attempt read boundary."""
+    import pytest
+    from core import storage
+
+    monkeypatch.setattr(storage, 'DATA', tmp_path)
+    monkeypatch.setattr(storage, '_DATA_BACKEND', 's3')
+    monkeypatch.setenv('S3_BUCKET_DATA', module.BUCKET)
+    monkeypatch.setenv('S3_PREFIX_DATA', 'data')
+    path = tmp_path / '_alerts/delivery_attempts_4h/stocks_eod/combo_signal' / ('a' * 64 + '.json')
+    key = module.PREFIX + 'a' * 64 + '.json'
+
+    for code, status, expected_missing in [
+        ('NoSuchKey', 404, True), ('NotFound', 404, True), ('404', 404, True),
+        ('AccessDenied', 403, False), ('403', 403, False), ('NoSuchBucket', 404, False),
+    ]:
+        class ErrorS3:
+            def __init__(self):
+                self.write_calls = 0
+            def get_object(self, **kwargs):
+                raise error(code, status)
+            def put_object(self, **kwargs):
+                self.write_calls += 1
+                raise error('PreconditionFailed', 412)
+
+        s3 = ErrorS3()
+        monkeypatch.setattr(storage, '_s3_client', lambda: s3)
+        if expected_missing:
+            assert storage.read_bytes_with_revision(path).data is None
+        else:
+            with pytest.raises(ClientError):
+                storage.read_bytes_with_revision(path)
+        result = module.run(FakeSTS(), s3, key)
+        assert (result['gates']['missing_read']['result'] == 'PASS') == expected_missing
+        assert s3.write_calls == (1 if expected_missing else 0)
+        if code in {'AccessDenied', '403'}:
+            assert result['gates']['missing_read']['category'] == 'ACCESS_DENIED'
+            assert result['gates']['conditional_create']['result'] == 'SKIP'
