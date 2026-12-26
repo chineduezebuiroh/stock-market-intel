@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -498,32 +499,73 @@ class EODPartResult:
     outcome: str
     category: str | None = None
     http_status: int | None = None
+    identity_digest: str | None = None
+    attempt_id: str | None = None
+    intent: str = "UNKNOWN"
 
 
-def send_eod_part(text: str, *, identity: str, chat_id: str) -> EODPartResult:
+def _report_eod_part(combo: str, index: int, total: int, result: EODPartResult) -> dict:
+    record = {"job": "stocks_eod", "notification": combo, "part_index": index,
+              "part_total": total, "outcome": result.outcome,
+              "identity_digest": result.identity_digest, "attempt_id": result.attempt_id,
+              "intent": result.intent, "category": result.category, "http_status": result.http_status}
+    print("[NOTIFICATION_PART] " + json.dumps(record, sort_keys=True), flush=True)
+    return record
+
+
+def send_eod_part(text: str, *, identity: str, chat_id: str,
+                  combo: str = "stocks_eod", part_index: int = 1, part_total: int = 1) -> EODPartResult:
     """A part is posted at most once unless an operator reconciles its record."""
     job, kind = "stocks_eod", "combo_signal"
     path = _attempt_path(job, kind, identity)
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    def event(outcome, category=None, status=None, attempt_id=None, intent="UNKNOWN"):
+        result = EODPartResult(outcome, category, status, digest, attempt_id, intent)
+        _report_eod_part(combo, part_index, part_total, result)
+        return result
+    # This correlation is emitted before any S3 write or Telegram POST.
+    event("LOOKUP_STARTED")
     try:
         previous, revision = _attempt_read(path)
-        if previous:
-            state = previous["state"]
-            if state == "CONFIRMED":
-                return EODPartResult("PREVIOUSLY_CONFIRMED")
-            if state == "HTTP_REJECTED":
-                return EODPartResult("HTTP_REJECTED", previous.get("category"), previous.get("http_status"))
-            if state == "INTENT_RECORDED":
-                return EODPartResult("NOT_ATTEMPTED", "UnresolvedIntent")
-            return EODPartResult("DELIVERY_UNCERTAIN", "UnresolvedAttempt")
-        now = datetime.now(timezone.utc).isoformat()
-        record = {"schema": 1, "job": job, "notification_type": kind, "identity_digest": digest,
-                  "attempt_id": uuid.uuid4().hex, "created_at": now, "updated_at": now,
-                  "state": "INTENT_RECORDED", "category": None, "http_status": None}
+    except Exception as exc:
+        return event("NOT_ATTEMPTED", "AttemptStore" + type(exc).__name__)
+    if previous:
+        state = previous["state"]
+        attempt_id = previous["attempt_id"]
+        if not isinstance(attempt_id, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt_id):
+            return event("NOT_ATTEMPTED", "InvalidAttemptRecord", intent="PRESENT")
+        if state == "CONFIRMED":
+            return event("PREVIOUSLY_CONFIRMED", attempt_id=attempt_id, intent="PRESENT")
+        if state == "HTTP_REJECTED":
+            category = previous.get("category")
+            if category not in {"HTTPError", "MessageTooLong", "EntityParseError"}:
+                category = "OtherRejection"
+            status = previous.get("http_status")
+            if isinstance(status, bool) or not isinstance(status, int) or not 400 <= status < 500:
+                status = None
+            return event("HTTP_REJECTED", category, status, attempt_id, "PRESENT")
+        if state == "INTENT_RECORDED":
+            return event("NOT_ATTEMPTED", "UnresolvedIntent", attempt_id=attempt_id, intent="PRESENT")
+        return event("DELIVERY_UNCERTAIN", "UnresolvedAttempt", attempt_id=attempt_id, intent="PRESENT")
+    now = datetime.now(timezone.utc).isoformat()
+    record = {"schema": 1, "job": job, "notification_type": kind, "identity_digest": digest,
+              "attempt_id": uuid.uuid4().hex, "created_at": now, "updated_at": now,
+              "state": "INTENT_RECORDED", "category": None, "http_status": None}
+    attempt_id = record["attempt_id"]
+    event("INTENT_CREATE_STARTED", attempt_id=attempt_id)
+    try:
         revision = _attempt_write(path, record, None)
+    except Exception as exc:
+        # A timeout or a failed conditional create does not prove absence: a
+        # different writer may own the key or the write may have succeeded.
+        return event("NOT_ATTEMPTED", "AttemptStore" + type(exc).__name__, attempt_id=attempt_id)
+    event("INTENT_RECORDED", attempt_id=attempt_id, intent="PRESENT")
+    try:
         revision = _transition_attempt(path, record, revision, "POST_STARTED")
     except Exception as exc:
-        return EODPartResult("NOT_ATTEMPTED", "AttemptStore" + type(exc).__name__)
+        return event("NOT_ATTEMPTED", "AttemptStore" + type(exc).__name__, attempt_id=attempt_id, intent="PRESENT")
+    # Flush the exact key correlation before POST, including the crash window.
+    event("POST_STARTED", attempt_id=attempt_id, intent="PRESENT")
     try:
         message_id = send_telegram_message(text, chat_id=chat_id, parse_mode=None)
     except TelegramDeliveryError as exc:
@@ -531,24 +573,23 @@ def send_eod_part(text: str, *, identity: str, chat_id: str) -> EODPartResult:
             _transition_attempt(path, record, revision, exc.outcome,
                                 category=exc.category, http_status=exc.status)
         except Exception:
-            # The durable POST_STARTED state suppresses a future automatic send.
-            return EODPartResult("HTTP_REJECTED" if exc.outcome == "HTTP_REJECTED" else "DELIVERY_UNCERTAIN",
-                                 "AttemptStoreUpdateFailed", exc.status)
-        return EODPartResult("HTTP_REJECTED" if exc.outcome == "HTTP_REJECTED" else "DELIVERY_UNCERTAIN",
-                             exc.category, exc.status)
+            return event("HTTP_REJECTED" if exc.outcome == "HTTP_REJECTED" else "DELIVERY_UNCERTAIN",
+                         "AttemptStoreUpdateFailed", exc.status, attempt_id, "PRESENT")
+        return event("HTTP_REJECTED" if exc.outcome == "HTTP_REJECTED" else "DELIVERY_UNCERTAIN",
+                     exc.category, exc.status, attempt_id, "PRESENT")
     except Exception as exc:
-        # The transport may have posted before an unexpected exception.
-        return EODPartResult("DELIVERY_UNCERTAIN", type(exc).__name__)
+        return event("DELIVERY_UNCERTAIN", type(exc).__name__, attempt_id=attempt_id, intent="PRESENT")
     try:
         _transition_attempt(path, record, revision, "CONFIRMED", message_id=message_id)
     except Exception:
-        return EODPartResult("DELIVERY_CONFIRMED_RECORD_UNCERTAIN", "AttemptStoreUpdateFailed")
-    return EODPartResult("NEWLY_SENT")
+        return event("DELIVERY_CONFIRMED_RECORD_UNCERTAIN", "AttemptStoreUpdateFailed", attempt_id=attempt_id, intent="PRESENT")
+    return event("NEWLY_SENT", attempt_id=attempt_id, intent="PRESENT")
 
 
-def _report_eod_disposition(combo_name: str, counts: dict[str, int], *, category: str | None = None) -> None:
+def _report_eod_disposition(combo_name: str, counts: dict[str, int], *, category: str | None = None,
+                            part_details: list[dict] | None = None) -> None:
     record = {"job": "stocks_eod", "notification": combo_name, "data_health": "SUCCESS",
-              "parts": counts, "category": category}
+              "parts": counts, "category": category, "part_details": part_details or []}
     line = json.dumps(record, sort_keys=True)
     print(f"[NOTIFICATION_DISPOSITION] {line}")
     summary = os.getenv("GITHUB_STEP_SUMMARY")
@@ -613,26 +654,39 @@ def notify_combo_signals(
             _report_eod_disposition(combo_name, counts, category="InvalidOrOversizedRow")
             return
         category = None
+        details = []
+        blocked = False
         for index, message in enumerate(messages):
             try:
                 destination = telegram_chat_id_for_route(route)
-                # The attempt store persists only the hash of this identity, not its contents.
                 identity = json.dumps(["eod-part-v2", combo_name, asof, fp, index,
                                        len(messages), message, destination], separators=(",", ":"))
-                result = send_eod_part(message, identity=identity, chat_id=destination)
+                if blocked:
+                    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+                    result = EODPartResult("NOT_ATTEMPTED", "EarlierPartUnresolved", identity_digest=digest)
+                    detail = _report_eod_part(combo_name, index + 1, len(messages), result)
+                else:
+                    result = send_eod_part(message, identity=identity, chat_id=destination,
+                                           combo=combo_name, part_index=index + 1, part_total=len(messages))
+                    detail = {"part_index": index + 1, "part_total": len(messages),
+                              "outcome": result.outcome, "identity_digest": result.identity_digest,
+                              "attempt_id": result.attempt_id, "intent": result.intent,
+                              "category": result.category, "http_status": result.http_status}
             except Exception as exc:
-                result = EODPartResult("NOT_ATTEMPTED", type(exc).__name__)
+                result = EODPartResult("NOT_ATTEMPTED", type(exc).__name__, intent="UNKNOWN")
+                detail = _report_eod_part(combo_name, index + 1, len(messages), result)
+            details.append(detail)
             counts[result.outcome] += 1
             if result.outcome not in {"NEWLY_SENT", "PREVIOUSLY_CONFIRMED"}:
-                counts["NOT_ATTEMPTED"] += len(messages) - index - 1
-                category = result.category
-                break
+                if not blocked:
+                    category = result.category
+                blocked = True
         if counts["NEWLY_SENT"] + counts["PREVIOUSLY_CONFIRMED"] == len(messages):
             try:
                 save_alert_fingerprint(key, fp, meta={"combo": combo_name, "asof": asof})
             except Exception:
                 category = "FingerprintStoreFailed"
-        _report_eod_disposition(combo_name, counts, category=category)
+        _report_eod_disposition(combo_name, counts, category=category, part_details=details)
         return
     msg = format_signal_message(combo_name=combo_name, asof=asof, rows=rows)
     if tracked_4h_job:

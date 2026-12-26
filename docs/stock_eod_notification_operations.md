@@ -58,18 +58,50 @@ registry mark, both combo dispositions, and each expected part. An absent
 notification can be legitimate when no signals exist; reconcile it with the
 combo health and signal count. Do not print signal content or chat IDs.
 
-There is currently no EOD log field linking a disposition to an individual
-attempt object: the EOD disposition reports aggregate counts and category but
-not part number, identity digest or attempt ID. The attempt record does not
-contain the original payload or destination. Locating a particular unresolved
-part therefore requires reproducing the exact original data, formatting,
-recipient and part ordering; a later overwritten snapshot or changed settings
-may prevent that reconstruction. Do not guess which object to alter, clear an
-uncertain record, or resend an uncertain part. Escalate for operator
-reconciliation. Establish a reviewed, safe correlation and reconciliation
-procedure before relying on automated recovery. Exactly-once delivery is not
-guaranteed: a changed payload/destination is a new identity, and a crash after
-registry success but before notifications can leave them unattempted.
+## Reconcile one notification part (read-only)
+
+1. In the run log, locate `[NOTIFICATION_PART]` or `part_details` in
+   `[NOTIFICATION_DISPOSITION]` for the affected combo and part. Record the
+   `identity_digest`, `part_index`, `part_total`, `outcome`, `intent` and
+   `attempt_id` when present. Correlation events are flushed before intent
+   creation and before the POST. The 64-hex digest is the object basename; it
+   is not a message or chat ID. Treat logs and digests as access-controlled.
+2. From an authorized, read-only environment with the repository and Python
+   dependencies installed, inspect exactly that record (replace the placeholder
+   with the digest from the log; do not paste payload or destination):
+
+   ```sh
+   python -m diagnostics.inspect_stock_eod_attempt <64-lowercase-hex-digest>
+   ```
+
+   The script does one `GetObject` for the fixed production bucket and EOD
+   attempt prefix; it performs no write, listing or Telegram call. It prints
+   allowlisted state, attempt ID, timestamps, HTTP status and message ID when
+   present. An access error is not proof of absence. A missing record after a
+   failed conditional create does not prove that no concurrent writer exists;
+   repeat the read only under the operator's read-only access policy. Compare
+   the record attempt ID to the log. An ID from `INTENT_CREATE_STARTED` is a
+   candidate until `intent` is `PRESENT`; a timeout or conditional conflict may
+   leave the actual record owned by another attempt. If IDs differ, stop and
+   investigate the other writer. For a pre-identity formatting/configuration
+   failure, a digest may be null because no attempt record was addressed.
+3. Inspect only already-available authorized Telegram evidence for that part
+   and time. Do not send a test message. `CONFIRMED` means do not retry;
+   `POST_STARTED` or `DELIVERY_UNCONFIRMED` means delivery is uncertain—do not
+   retry or reset based on absence of visible evidence. `HTTP_REJECTED` means
+   the recorded request was rejected; `INTENT_RECORDED` means this protocol
+   did not start its POST. Even for these states, check ownership and concurrent
+   activity and seek separately authorized, reviewed recovery before any retry.
+   A `POST_STARTED` record can remain after Telegram confirmed delivery if the
+   confirmation write failed; use the part log and available Telegram evidence
+   to distinguish this case. If evidence is missing or conflicts, escalate and
+   leave the record unchanged.
+4. Preserve the log, record digest, matching attempt ID, observed state and
+   decision. Do not print message text, raw destination or credentials. This
+   procedure does not reset records or replay messages. Exactly-once delivery
+   is not guaranteed: changed payloads or destinations are new identities, and
+   a crash after registry success but before notifications can leave them
+   unattempted.
 
 If the rollout needs to be reversed, use the normal separately authorized code
 rollback process. A rollback to prior code can restore notification-coupled

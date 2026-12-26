@@ -338,3 +338,141 @@ def test_eod_multipart_recovery_after_store_failure_before_post(monkeypatch, tmp
     run()
     assert posts == messages
     assert '"PREVIOUSLY_CONFIRMED": 1' in capsys.readouterr().out
+
+
+def part_events(output):
+    return [json.loads(line.split(' ', 1)[1]) for line in output.splitlines()
+            if line.startswith('[NOTIFICATION_PART] ')]
+
+
+def test_eod_correlation_is_logged_before_post_and_preserved_on_success_and_rerun(monkeypatch, attempt_store, capsys):
+    def send(*args, **kwargs):
+        events = part_events(capsys.readouterr().out)
+        assert [event['outcome'] for event in events][-1] == 'POST_STARTED'
+        assert events[-1]['part_index'] == 2 and events[-1]['part_total'] == 3
+        assert events[-1]['intent'] == 'PRESENT' and events[-1]['attempt_id']
+        send.before_post = events
+        return 77
+    monkeypatch.setattr(notify, 'send_telegram_message', send)
+    args = dict(identity='secret-identity', chat_id='private-chat', combo='demo', part_index=2, part_total=3)
+    first = notify.send_eod_part('private-message', **args)
+    success_log = capsys.readouterr().out
+    assert first.outcome == 'NEWLY_SENT' and first.intent == 'PRESENT'
+    assert first.identity_digest == send.before_post[0]['identity_digest']
+    assert first.attempt_id == send.before_post[-1]['attempt_id']
+    second = notify.send_eod_part('private-message', **args)
+    rerun = capsys.readouterr().out
+    assert second.outcome == 'PREVIOUSLY_CONFIRMED' and second.attempt_id == first.attempt_id
+    for secret in ('secret-identity', 'private-chat', 'private-message'):
+        assert secret not in json.dumps(send.before_post) + success_log + rerun
+
+
+@pytest.mark.parametrize('status,outcome', [(400, 'HTTP_REJECTED'), (None, 'DELIVERY_UNCERTAIN')])
+def test_eod_failure_and_rerun_share_durable_correlation(monkeypatch, attempt_store, capsys, status, outcome):
+    calls = []
+    def fail(*args, **kwargs):
+        calls.append(1)
+        raise notify.TelegramDeliveryError('HTTPError' if status else 'ReadTimeout', status)
+    monkeypatch.setattr(notify, 'send_telegram_message', fail)
+    args = dict(identity='identity', chat_id='chat', combo='demo', part_index=2, part_total=4)
+    first = notify.send_eod_part('message', **args)
+    second = notify.send_eod_part('message', **args)
+    assert first.outcome == second.outcome == outcome and len(calls) == 1
+    assert first.identity_digest == second.identity_digest and first.attempt_id == second.attempt_id
+    assert first.intent == second.intent == 'PRESENT'
+    events = part_events(capsys.readouterr().out)
+    assert all(event['identity_digest'] == first.identity_digest for event in events)
+    assert events[-1]['part_index'] == 2 and events[-1]['part_total'] == 4
+
+
+def test_failed_conditional_intent_create_does_not_claim_record_exists(monkeypatch, attempt_store, capsys):
+    monkeypatch.setattr(notify, '_attempt_write', lambda *a, **kw: (_ for _ in ()).throw(notify.storage.StoragePreconditionFailed('private')))
+    monkeypatch.setattr(notify, 'send_telegram_message', lambda *a, **kw: pytest.fail('posted'))
+    result = notify.send_eod_part('message', identity='identity', chat_id='chat', part_index=1, part_total=2)
+    assert result.outcome == 'NOT_ATTEMPTED' and result.intent == 'UNKNOWN'
+    assert result.identity_digest and result.attempt_id
+    events = part_events(capsys.readouterr().out)
+    assert events[-1]['intent'] == 'UNKNOWN' and events[-1]['attempt_id'] == result.attempt_id
+    assert not notify._attempt_path('stocks_eod', 'combo_signal', 'identity').exists()
+
+
+def test_durable_intent_and_confirmation_write_failure_remain_correlated(monkeypatch, attempt_store, capsys):
+    original = notify._transition_attempt
+    def fail_confirmation(path, record, revision, state, **kw):
+        if state == 'CONFIRMED':
+            raise OSError('private')
+        return original(path, record, revision, state, **kw)
+    monkeypatch.setattr(notify, '_transition_attempt', fail_confirmation)
+    monkeypatch.setattr(notify, 'send_telegram_message', lambda *a, **kw: 7)
+    result = notify.send_eod_part('message', identity='identity', chat_id='chat')
+    assert result.outcome == 'DELIVERY_CONFIRMED_RECORD_UNCERTAIN' and result.intent == 'PRESENT'
+    events = part_events(capsys.readouterr().out)
+    assert events[-1]['identity_digest'] == result.identity_digest and events[-1]['attempt_id'] == result.attempt_id
+    assert json.loads(notify._attempt_path('stocks_eod', 'combo_signal', 'identity').read_text())['state'] == 'POST_STARTED'
+
+
+def test_transition_failure_after_intent_is_present_and_never_posts(monkeypatch, attempt_store, capsys):
+    monkeypatch.setattr(notify, '_transition_attempt', lambda *a, **kw: (_ for _ in ()).throw(OSError('private')))
+    monkeypatch.setattr(notify, 'send_telegram_message', lambda *a, **kw: pytest.fail('posted'))
+    result = notify.send_eod_part('message', identity='identity', chat_id='chat')
+    assert result.outcome == 'NOT_ATTEMPTED' and result.intent == 'PRESENT'
+    assert part_events(capsys.readouterr().out)[-1]['intent'] == 'PRESENT'
+    assert json.loads(notify._attempt_path('stocks_eod', 'combo_signal', 'identity').read_text())['state'] == 'INTENT_RECORDED'
+
+
+def test_existing_untrusted_attempt_metadata_is_not_logged(monkeypatch, attempt_store, capsys):
+    import hashlib
+    identity = 'identity'
+    path = notify._attempt_path('stocks_eod', 'combo_signal', identity)
+    digest = hashlib.sha256(identity.encode()).hexdigest()
+    record = {'schema': 1, 'job': 'stocks_eod', 'notification_type': 'combo_signal',
+              'identity_digest': digest, 'attempt_id': 'a' * 32, 'created_at': 'x', 'updated_at': 'x',
+              'state': 'HTTP_REJECTED', 'category': 'private-recipient', 'http_status': 'private-message'}
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(record))
+    monkeypatch.setattr(notify, 'send_telegram_message', lambda *a, **kw: pytest.fail('posted'))
+    result = notify.send_eod_part('message', identity=identity, chat_id='chat')
+    assert result.category == 'OtherRejection' and result.http_status is None
+    assert 'private-' not in capsys.readouterr().out
+
+
+def test_multipart_disposition_contains_safe_correlation_for_failed_and_unsent_parts(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(notify, 'DATA', tmp_path)
+    monkeypatch.setenv('TELEGRAM_CHAT_ID_STOCKS_EOD', 'private-recipient')
+    df = pd.DataFrame([{'symbol': f'PRIVATE{i}', 'signal': 'long', 'lower_date': '2026-12-18'} for i in range(1500)])
+    df.to_parquet(tmp_path / 'combo_demo.parquet')
+    calls = []
+    def send(text, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise notify.TelegramDeliveryError('HTTPError', 400)
+        return 5
+    monkeypatch.setattr(notify, 'send_telegram_message', send)
+    notify.notify_combo_signals('demo', only_if_changed=False, route='stocks_eod')
+    output = capsys.readouterr().out
+    dispositions = [json.loads(line.split(' ', 1)[1]) for line in output.splitlines()
+                    if line.startswith('[NOTIFICATION_DISPOSITION] ')]
+    parts = dispositions[-1]['part_details']
+    assert len(parts) >= 3 and parts[0]['outcome'] == 'NEWLY_SENT'
+    assert parts[1]['outcome'] == 'HTTP_REJECTED' and parts[1]['intent'] == 'PRESENT'
+    assert parts[1]['attempt_id'] and len(parts[1]['identity_digest']) == 64
+    assert all(part['outcome'] == 'NOT_ATTEMPTED' and part['intent'] == 'UNKNOWN' and
+               len(part['identity_digest']) == 64 for part in parts[2:])
+    assert 'private-recipient' not in output and 'PRIVATE0' not in output
+
+
+def test_ambiguous_intent_creation_is_unknown_even_if_write_succeeded(monkeypatch, attempt_store, capsys):
+    original = notify._attempt_write
+    def write_then_timeout(path, record, revision):
+        original(path, record, revision)
+        raise OSError('timeout')
+    monkeypatch.setattr(notify, '_attempt_write', write_then_timeout)
+    monkeypatch.setattr(notify, 'send_telegram_message', lambda *a, **kw: pytest.fail('posted'))
+    first = notify.send_eod_part('message', identity='identity', chat_id='chat')
+    assert first.outcome == 'NOT_ATTEMPTED' and first.intent == 'UNKNOWN'
+    assert notify._attempt_path('stocks_eod', 'combo_signal', 'identity').exists()
+    monkeypatch.setattr(notify, '_attempt_write', original)
+    second = notify.send_eod_part('message', identity='identity', chat_id='chat')
+    assert second.outcome == 'NOT_ATTEMPTED' and second.intent == 'PRESENT'
+    assert second.identity_digest == first.identity_digest and second.attempt_id == first.attempt_id
+    assert 'timeout' not in capsys.readouterr().out
