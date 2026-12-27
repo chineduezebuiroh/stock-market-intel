@@ -33,7 +33,7 @@ def inspect(s3, digest: str) -> dict:
     except ClientError as exc:
         code = str(exc.response.get("Error", {}).get("Code", ""))
         category = "NOT_FOUND" if code in {"NoSuchKey", "NotFound", "404"} else "ACCESS_OR_READ_ERROR"
-        return {"result": category, "identity_digest": digest}
+        return {"result": category, "identity_digest": digest, "guidance": "UNKNOWN_DO_NOT_RETRY"}
     except Exception:
         return {"result": "READ_OR_PARSE_ERROR", "identity_digest": digest}
     try:

@@ -77,9 +77,11 @@ combo health and signal count. Do not print signal content or chat IDs.
    The script does one `GetObject` for the fixed production bucket and EOD
    attempt prefix; it performs no write, listing or Telegram call. It prints
    allowlisted state, attempt ID, timestamps, HTTP status and message ID when
-   present. An access error is not proof of absence. A missing record after a
-   failed conditional create does not prove that no concurrent writer exists;
-   repeat the read only under the operator's read-only access policy. Compare
+   present. `NOT_FOUND` and access errors do not establish that retry is safe,
+   including after uncertain S3 writes: a prior POST, concurrent writer, later
+   deletion, or an ambiguous write can make the delivery history uncertain.
+   Do not automatically retry, reset or infer non-delivery from `NOT_FOUND`.
+   Escalate and repeat the read only under the operator's read-only access policy. Compare
    the record attempt ID to the log. An ID from `INTENT_CREATE_STARTED` is a
    candidate until `intent` is `PRESENT`; a timeout or conditional conflict may
    leave the actual record owned by another attempt. If IDs differ, stop and

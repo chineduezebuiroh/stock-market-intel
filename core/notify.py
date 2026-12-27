@@ -657,15 +657,18 @@ def notify_combo_signals(
         details = []
         blocked = False
         for index, message in enumerate(messages):
+            digest = None
+            send_started = False
             try:
                 destination = telegram_chat_id_for_route(route)
                 identity = json.dumps(["eod-part-v2", combo_name, asof, fp, index,
                                        len(messages), message, destination], separators=(",", ":"))
+                digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
                 if blocked:
-                    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
                     result = EODPartResult("NOT_ATTEMPTED", "EarlierPartUnresolved", identity_digest=digest)
                     detail = _report_eod_part(combo_name, index + 1, len(messages), result)
                 else:
+                    send_started = True
                     result = send_eod_part(message, identity=identity, chat_id=destination,
                                            combo=combo_name, part_index=index + 1, part_total=len(messages))
                     detail = {"part_index": index + 1, "part_total": len(messages),
@@ -673,7 +676,9 @@ def notify_combo_signals(
                               "attempt_id": result.attempt_id, "intent": result.intent,
                               "category": result.category, "http_status": result.http_status}
             except Exception as exc:
-                result = EODPartResult("NOT_ATTEMPTED", type(exc).__name__, intent="UNKNOWN")
+                # Once the send function was entered, a POST may have occurred.
+                outcome = "DELIVERY_UNCERTAIN" if send_started else "NOT_ATTEMPTED"
+                result = EODPartResult(outcome, type(exc).__name__, identity_digest=digest, intent="UNKNOWN")
                 detail = _report_eod_part(combo_name, index + 1, len(messages), result)
             details.append(detail)
             counts[result.outcome] += 1

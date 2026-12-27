@@ -476,3 +476,24 @@ def test_ambiguous_intent_creation_is_unknown_even_if_write_succeeded(monkeypatc
     assert second.outcome == 'NOT_ATTEMPTED' and second.intent == 'PRESENT'
     assert second.identity_digest == first.identity_digest and second.attempt_id == first.attempt_id
     assert 'timeout' not in capsys.readouterr().out
+
+
+def test_unexpected_send_exception_preserves_digest_and_is_uncertain(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(notify, 'DATA', tmp_path)
+    monkeypatch.setenv('TELEGRAM_CHAT_ID_STOCKS_EOD', 'private-recipient')
+    pd.DataFrame([{'symbol': 'PRIVATE-TICKER', 'signal': 'long', 'lower_date': '2026-12-18'}]).to_parquet(tmp_path / 'combo_demo.parquet')
+    observed = []
+    def unexpected(message, *, identity, **kwargs):
+        observed.append(hashlib.sha256(identity.encode('utf-8')).hexdigest())
+        raise RuntimeError('private-message private-recipient')
+    import hashlib
+    monkeypatch.setattr(notify, 'send_eod_part', unexpected)
+    notify.notify_combo_signals('demo', only_if_changed=False, route='stocks_eod')
+    output = capsys.readouterr().out
+    events = part_events(output)
+    assert len(observed) == 1 and events[-1]['identity_digest'] == observed[0]
+    assert events[-1]['outcome'] == 'DELIVERY_UNCERTAIN' and events[-1]['intent'] == 'UNKNOWN'
+    disposition = next(json.loads(line.split(' ', 1)[1]) for line in output.splitlines()
+                       if line.startswith('[NOTIFICATION_DISPOSITION] '))
+    assert disposition['part_details'][0]['identity_digest'] == observed[0]
+    assert 'private-message' not in output and 'private-recipient' not in output and 'PRIVATE-TICKER' not in output

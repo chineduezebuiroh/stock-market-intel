@@ -42,9 +42,10 @@ def test_not_found_and_denial_are_distinct_and_sanitized():
             self.code = code
         def get_object(self, **kwargs):
             raise ClientError({'Error': {'Code': self.code, 'Message': 'secret'}}, 'GetObject')
-    assert inspector.inspect(Fake('NoSuchKey'), DIGEST)['result'] == 'NOT_FOUND'
+    missing = inspector.inspect(Fake('NoSuchKey'), DIGEST)
+    assert missing['result'] == 'NOT_FOUND' and missing['guidance'] == 'UNKNOWN_DO_NOT_RETRY'
     denied = inspector.inspect(Fake('AccessDenied'), DIGEST)
-    assert denied['result'] == 'ACCESS_OR_READ_ERROR' and 'secret' not in str(denied)
+    assert denied['result'] == 'ACCESS_OR_READ_ERROR' and denied['guidance'] == 'UNKNOWN_DO_NOT_RETRY' and 'secret' not in str(denied)
 
 
 def test_mismatched_or_malicious_record_is_never_echoed():
