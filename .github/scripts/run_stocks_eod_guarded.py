@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
 from core.health import run_combo_health, print_results, require_stock_eod_final_coverage
 from core.guard import run_registry_guarded
 #from core.signal_alerts import notify_on_signals
-from core.notify import notify_combo_signals, notify_stock_eod_failure
+from core.notify import notify_combo_signals, notify_stock_eod_failure, report_delivery_warning, TelegramDeliveryError
 
 # =======================================================
 # ----- Config: Set job name constant for auidt log -----
@@ -71,8 +71,6 @@ def run_profile() -> None:
             results += run_combo_health(combos=["stocks_c_dwm_shortlist"], universe_csv="shortlist_stocks.csv")
             results += run_combo_health(combos=["stocks_c_dwm_all"], universe_csv=None)
             print_results(results)
-            notify_combo_signals("stocks_c_dwm_shortlist", only_if_changed=False, route="stocks_eod")
-            notify_combo_signals("stocks_c_dwm_all", only_if_changed=False, route="stocks_eod")
         except Exception as original_error:
             if coverage is None and report_path.exists():
                 try:
@@ -90,28 +88,24 @@ def run_profile() -> None:
             raise
 
 
+def notify_after_success() -> None:
+    for combo in ("stocks_c_dwm_shortlist", "stocks_c_dwm_all"):
+        try:
+            notify_combo_signals(combo, only_if_changed=False, route="stocks_eod")
+        except TelegramDeliveryError as exc:
+            report_delivery_warning(JOB_NAME, combo, exc.category, exc.status, "SUCCESS", exc.outcome,
+                                    digest=exc.digest, attempt_id=exc.attempt_id, revision=exc.revision)
+        except Exception as exc:
+            report_delivery_warning(JOB_NAME, combo, type(exc).__name__, None, "SUCCESS", "NOTIFICATION_ERROR")
+
+
 def main() -> None:
-    event_name = os.getenv("GITHUB_EVENT_NAME", "")
-
-    # Manual runs:
-    # - bypass registry check so you can force a run anytime
-    # - still mark successful execution afterward
-    if event_name == "workflow_dispatch":
+    manual = os.getenv("GITHUB_EVENT_NAME", "") == "workflow_dispatch"
+    if manual:
         print("[INFO] Triggered via workflow_dispatch; bypassing registry guard.")
-        run_registry_guarded(
-            job_name=JOB_NAME,
-            fn=run_profile,
-            bypass_registry=True,
-        )
-        return
-
-    # Scheduled runs:
-    # - obey execution registry (active flag + last_execution/check_window_hours)
-    run_registry_guarded(
-        job_name=JOB_NAME,
-        fn=run_profile,
-        bypass_registry=False,
-    )
+    completed = run_registry_guarded(job_name=JOB_NAME, fn=run_profile, bypass_registry=manual)
+    if completed:
+        notify_after_success()
 
 
 if __name__ == "__main__":

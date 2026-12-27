@@ -88,7 +88,7 @@ def test_plain_failure_transport_does_not_change_default_signal_markdown(monkeyp
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test")
     sent = []
     from types import SimpleNamespace
-    monkeypatch.setattr(notify.requests, "post", lambda url, **kw: sent.append(kw["data"]) or SimpleNamespace(ok=True))
+    monkeypatch.setattr(notify.requests, "post", lambda url, **kw: sent.append(kw["data"]) or SimpleNamespace(ok=True, json=lambda: {"ok": True, "result": {"message_id": 42}}))
     kwargs = {"parse_mode": None} if plain else {}
     notify.send_telegram_message("text", chat_id="test", **kwargs)
     assert ("parse_mode" not in sent[0]) if plain else sent[0]["parse_mode"] == "Markdown"
