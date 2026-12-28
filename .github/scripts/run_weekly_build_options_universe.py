@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 import pandas as pd
 
@@ -112,12 +113,33 @@ def run_profile() -> None:
         [sys.executable, str(root / "jobs" / "run_build_options_universe.py")],
     ]
 
-    for cmd in cmds:
-        print(f"[INFO] Running: {' '.join(cmd)}")
-        subprocess.run(cmd, check=True)
+    # An explicit local receipt prevents a no-result acquisition from reusing
+    # old reference files as though a new candidate had been generated.
+    with tempfile.TemporaryDirectory(prefix="weekly-options-build-") as directory:
+        receipt = Path(directory) / "built.txt"
+        previous = os.environ.get("OPTIONS_BUILD_RECEIPT")
+        os.environ["OPTIONS_BUILD_RECEIPT"] = str(receipt)
+        try:
+            for cmd in cmds:
+                print(f"[INFO] Running: {' '.join(cmd)}")
+                subprocess.run(cmd, check=True)
+            if not receipt.is_file() or receipt.read_text(encoding="utf-8") != "built\n":
+                raise RuntimeError("options universe build produced no candidate")
+        finally:
+            if previous is None:
+                os.environ.pop("OPTIONS_BUILD_RECEIPT", None)
+            else:
+                os.environ["OPTIONS_BUILD_RECEIPT"] = previous
 
     # ✅ Sanity-check outputs (fail loudly if bad)
     validate_options_universe(root)
+
+
+def _set_built_output() -> None:
+    output = os.getenv("GITHUB_OUTPUT")
+    if output:
+        with open(output, "a", encoding="utf-8") as stream:
+            stream.write("built=true\n")
 
 
 def main() -> None:
@@ -132,9 +154,11 @@ def main() -> None:
             job_name=JOB_NAME,
             fn=run_profile,
             bypass_registry=True,
+            mark_on_success=False,
         )
         if executed:
-            print("[OK] options universe build completed.")
+            print("[BUILT] options universe validated; publication pending.")
+            _set_built_output()
         return
 
     # ✅ Scheduled runs: enforce DST-aware time window
@@ -170,9 +194,11 @@ def main() -> None:
         job_name=JOB_NAME,
         fn=run_profile,
         bypass_registry=False,
+        mark_on_success=False,
     )
     if executed:
-        print("[OK] options universe build completed.")
+        print("[BUILT] options universe validated; publication pending.")
+        _set_built_output()
     else:
         print("[SKIP] options universe build was not executed.")
 

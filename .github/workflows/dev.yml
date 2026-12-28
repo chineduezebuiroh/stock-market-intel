@@ -27,3 +27,10 @@ jobs:
       - name: Basic sanity check (compile Python files)
         run: |
           python -m compileall .
+
+      - name: Test weekly publication and recovery
+        env:
+          DATA_BACKEND: local
+        run: |
+          python -m pip install pytest
+          python -m pytest -q tests/test_weekly_options_publication.py tests/test_weekly_build_options_universe_runner.py tests/test_execution_registry_guard.py
