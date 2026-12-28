@@ -156,7 +156,7 @@ def run_jobs(run_id, token, attempt=None):
     return {step["name"]: step for step in data["jobs"][0].get("steps", [])}
 
 
-def artifact_identity(run_id, attempt, token):
+def artifact_identity(run_id, attempt, token, *, allow_expired=False):
     name = f"weekly-options-candidate-{run_id}-{attempt}"
     matches = []
     for page in range(1, 101):
@@ -164,7 +164,7 @@ def artifact_identity(run_id, attempt, token):
         items = data.get("artifacts")
         if not isinstance(items, list):
             raise PublicationError("cannot verify artifact identity")
-        matches.extend(item for item in items if item.get("name") == name and not item.get("expired"))
+        matches.extend(item for item in items if item.get("name") == name and (allow_expired or not item.get("expired")))
         if len(items) < 100:
             break
     else:
@@ -288,15 +288,13 @@ def assert_no_pending_candidate(*, token, current_run, now=None):
                 raise ValueError()
         except (KeyError, AttributeError, TypeError, ValueError) as exc:
             raise PublicationError("cannot determine prior run age or attempts") from exc
-        if now - updated > MAX_AGE:
-            continue
         for attempt in range(1, attempts + 1):
             if str(run["id"]) == current_run and str(attempt) == os.environ.get("GITHUB_RUN_ATTEMPT"):
                 continue
             steps = run_jobs(str(run["id"]), token, str(attempt))
             if (steps.get(STEP_UPLOAD, {}).get("conclusion") == "success" and
                     steps.get(STEP_PUBLISH, {}).get("conclusion") != "success"):
-                artifact = artifact_identity(str(run["id"]), str(attempt), token)
+                artifact = artifact_identity(str(run["id"]), str(attempt), token, allow_expired=True)
                 pending.append((str(run["id"]), str(attempt), artifact["id"]))
     if not pending:
         return

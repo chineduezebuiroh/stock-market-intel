@@ -39,9 +39,13 @@ The scheduled build and manual recovery use the same repository-wide
 serializes running group members but does not block unrelated PR merges.
 GitHub may replace an older *pending* run when a newer run enters the same
 group; the stored candidate survives for its retention period. Before new
-acquisition, a fail-closed check blocks a recent successfully uploaded candidate
+acquisition, a fail-closed check blocks any successfully uploaded candidate
 whose publication failed or was interrupted, unless a successful trusted
-recovery for that exact source run/attempt is recorded. The check does not
+recovery for that exact source run, attempt and artifact ID is recorded. The
+check does not age unresolved candidates out: if the artifact or its metadata
+has expired, review and a separately authorized remediation are required.
+The check scans historical attempts, so unavailable GitHub history or API
+limits can stop acquisition until the evidence is restored or reviewed. The check does not
 start a second acquisition workflow or add a schedule. Queued same-group runs
 have not acquired and do not block the currently running member.
 

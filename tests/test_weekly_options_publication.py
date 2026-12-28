@@ -16,7 +16,7 @@ spec.loader.exec_module(pub)
 
 @pytest.fixture(autouse=True)
 def fake_artifact_identity(monkeypatch):
-    monkeypatch.setattr(pub, 'artifact_identity', lambda run_id, attempt, token: {
+    monkeypatch.setattr(pub, 'artifact_identity', lambda run_id, attempt, token, **kwargs: {
         'name': f'weekly-options-candidate-{run_id}-{attempt}', 'id': int(run_id) * 100 + int(attempt)})
 
 
@@ -704,3 +704,25 @@ def test_failed_or_delayed_schedules_do_not_make_old_receipt_current(repository,
     # week, and the following Sunday's schedule, still require a refresh.
     for elapsed in (timedelta(days=7, hours=2), timedelta(days=8), timedelta(days=14)):
         assert not pub.recently_published(now=start + elapsed)
+
+
+def test_expired_unresolved_candidate_still_blocks_fresh_acquisition(monkeypatch):
+    now = datetime.now(timezone.utc)
+    run = {'id': 100, 'run_attempt': 1, 'head_branch': 'main', 'event': 'schedule',
+           'status': 'completed', 'updated_at': (now - timedelta(days=30)).isoformat()}
+    monkeypatch.setattr(pub, 'workflow_runs', lambda name, token: iter([run] if name.startswith('weekly_build') else []))
+    monkeypatch.setattr(pub, 'run_jobs', lambda *a: {
+        pub.STEP_UPLOAD: {'conclusion': 'success'}, pub.STEP_PUBLISH: {'conclusion': 'failure'}})
+    with pytest.raises(pub.PublicationError, match='awaits publication'):
+        pub.assert_no_pending_candidate(token='test', current_run='101', now=now)
+
+
+def test_expired_artifact_metadata_is_only_allowed_for_pending_check(monkeypatch):
+    monkeypatch.undo()
+    real = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(real)
+    monkeypatch.setattr(real, 'github_json', lambda endpoint, token: {
+        'artifacts': [{'name': 'weekly-options-candidate-100-1', 'id': 12345, 'expired': True}]})
+    assert real.artifact_identity('100', '1', 'token', allow_expired=True)['id'] == 12345
+    with pytest.raises(real.PublicationError, match='expired'):
+        real.artifact_identity('100', '1', 'token')
