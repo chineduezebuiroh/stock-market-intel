@@ -1,0 +1,30 @@
+name: Read-only Stock EOD notification evidence
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_EOD_FORENSICS_READONLY_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_EOD_FORENSICS_READONLY_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: us-east-1
+      HISTORICAL_CHECKOUT: ${{ github.workspace }}/historical
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: diagnostic
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: eb84fcea078c959ff4880a4255db788665b470bd
+          path: historical
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install pandas pyarrow boto3 s3fs requests
+      - name: Print aggregates only
+        run: python diagnostic/.github/scripts/inspect_stock_eod_notification.py
