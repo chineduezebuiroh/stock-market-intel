@@ -1,4 +1,5 @@
 import time
+import os
 
 import sys
 from pathlib import Path
@@ -290,6 +291,10 @@ def build_options_universe():
     # 🔹 NEW: immediately regenerate symbol→ETF mapping
     write_options_etf_mapping()
     print("[OK] Refreshed symbol_to_etf_options_eligible.csv")
+    # Optional local handoff: only emitted after both primary files were written.
+    receipt = os.getenv("OPTIONS_BUILD_RECEIPT")
+    if receipt:
+        Path(receipt).write_text("built\n", encoding="utf-8")
 
 if __name__ == "__main__":
     build_options_universe()

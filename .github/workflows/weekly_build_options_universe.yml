@@ -1,21 +1,23 @@
-# .github/workflows/weekly_build_options_universe.yml
 name: Weekly – Build Options Universe
 
 on:
   schedule:
-    # Every Sunday at 07:00 UTC (~02:30 est DST-aware)
     - cron: "30 6-8 * * 0"
   workflow_dispatch: {}
 
+# Shared with the publication-only recovery workflow. GitHub may replace an
+# older pending run in a concurrency group; uploaded artifacts remain available.
 concurrency:
   group: options-universe
   cancel-in-progress: false
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   build-options-universe:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
       DATA_BACKEND: s3
@@ -33,43 +35,40 @@ jobs:
       EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
       EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
       EMAIL_TO: ${{ secrets.EMAIL_TO }}
-
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: true
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-
-      - name: Run weekly options-universe rebuild (DST-aware, NY time)
-        run: |
-          python .github/scripts/run_weekly_build_options_universe.py
-
-      - name: Commit updated ref universe & ETF mapping
-        if: success() && github.ref_name == 'main'
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          
-          git add \
-            ref/nasdaqlisted.txt \
-            ref/otherlisted.txt \
-            ref/options_eligible.csv \
-            ref/symbol_to_etf_options_eligible.csv
-            
-          # Only commit if there are staged changes
-          if git diff --cached --quiet; then
-            echo "No changes to commit."
-          else
-            git commit -m "Update options universe & ETF mapping [skip ci]"
-            git push
-          fi
+      - name: Check for an unpublished candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/weekly_options_publication.py prebuild
+      - name: Build weekly options candidate
+        id: build
+        run: python .github/scripts/run_weekly_build_options_universe.py
+      - name: Capture manifest and all four reference files
+        if: steps.build.outputs.built == 'true'
+        run: python .github/scripts/weekly_options_publication.py capture --directory "$RUNNER_TEMP/weekly-options-candidate"
+      - name: Upload generated candidate
+        if: steps.build.outputs.built == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekly-options-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/weekly-options-candidate/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Publish verified candidate and mark registry
+        if: steps.build.outputs.built == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/weekly_options_publication.py publish --directory "$RUNNER_TEMP/weekly-options-candidate"

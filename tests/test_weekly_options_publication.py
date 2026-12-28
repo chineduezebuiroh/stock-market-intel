@@ -1,0 +1,401 @@
+from datetime import datetime, timedelta, timezone
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('weekly_options_publication', ROOT / '.github/scripts/weekly_options_publication.py')
+pub = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pub)
+
+
+def call(*args, cwd):
+    return subprocess.run(['git', *map(str, args)], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def repository(tmp_path, monkeypatch):
+    remote = tmp_path / 'remote.git'
+    subprocess.run(['git', 'init', '--bare', '--initial-branch=main', str(remote)], check=True, capture_output=True)
+    work = tmp_path / 'work'
+    subprocess.run(['git', 'clone', str(remote), str(work)], check=True, capture_output=True)
+    call('config', 'user.email', 'test@example.invalid', cwd=work)
+    call('config', 'user.name', 'test', cwd=work)
+    for p in pub.TARGETS:
+        f = work / p
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text('symbol|name\nOLD|old\n' if p.endswith('.txt') else 'symbol,name\nOLD,old\n')
+    (work / 'config').mkdir()
+    (work / 'config' / 'policy.csv').write_text('symbol\nAAA\n')
+    (work / 'README.md').write_text('initial\n')
+    call('add', '.', cwd=work)
+    call('commit', '-m', 'base', cwd=work)
+    call('push', 'origin', 'main', cwd=work)
+    monkeypatch.setattr(pub, 'ROOT', work)
+    for p in pub.TARGETS:
+        (work / p).write_text('symbol|name\nNEW|new\n' if p.endswith('.txt') else 'symbol,name\nNEW,new\n')
+    candidate = tmp_path / 'artifact'
+    manifest = pub.capture(candidate, '100', '1')
+    return SimpleNamespace(root=work, remote=remote, candidate=candidate, manifest=manifest, tmp=tmp_path)
+
+
+def advance(repo, *, path='README.md', text='concurrent\n'):
+    other = repo.tmp / ('other-' + str(len(list(repo.tmp.glob('other-*')))))
+    subprocess.run(['git', 'clone', str(repo.remote), str(other)], check=True, capture_output=True)
+    call('config', 'user.email', 'other@example.invalid', cwd=other)
+    call('config', 'user.name', 'other', cwd=other)
+    (other / path).write_text(text)
+    call('add', path, cwd=other)
+    call('commit', '-m', 'concurrent change', cwd=other)
+    sha = call('rev-parse', 'HEAD', cwd=other)
+    call('push', 'origin', 'main', cwd=other)
+    return sha
+
+
+def test_manifest_captures_four_outputs_and_generation_context(repository):
+    m = pub.read_candidate(repository.candidate)
+    assert set(m['files']) == set(pub.TARGETS)
+    assert all(entry['rows'] == 1 and entry['bytes'] > 0 for entry in m['files'].values())
+    assert m['checkout_sha'] == call('rev-parse', 'HEAD', cwd=repository.root)
+    assert m['run_id'] == '100' and m['run_attempt'] == '1' and m['input_tree_sha256']
+    assert {'pandas', 'numpy', 'yfinance'} == set(m['runtime'])
+
+
+@pytest.mark.parametrize('change', ['missing', 'corrupt', 'stale', 'future', 'missing_manifest'])
+def test_invalid_candidate_fails_closed(repository, change):
+    f = repository.candidate / pub.TARGETS[0]
+    manifest_path = repository.candidate / 'manifest.json'
+    if change == 'missing': f.unlink()
+    elif change == 'corrupt': f.write_text('corrupted')
+    elif change == 'missing_manifest': manifest_path.unlink()
+    else:
+        data = json.loads(manifest_path.read_text())
+        data['generated_at'] = (datetime.now(timezone.utc) + (timedelta(days=1) if change == 'future' else -timedelta(days=8))).isoformat()
+        manifest_path.write_text(json.dumps(data))
+    with pytest.raises(pub.PublicationError):
+        pub.read_candidate(repository.candidate)
+
+
+def test_unrelated_main_change_is_preserved_and_retry_is_idempotent(repository):
+    other = advance(repository)
+    sha, status = pub.publish(repository.candidate, repository.manifest)
+    assert status == 'PUBLISHED'
+    assert call('merge-base', '--is-ancestor', other, sha, cwd=repository.root) == ''
+    assert call('show', f'{sha}:README.md', cwd=repository.root) == 'concurrent'
+    for path in pub.TARGETS:
+        assert call('show', f'{sha}:{path}', cwd=repository.root) == (repository.candidate / path).read_text().strip()
+    assert pub.publish(repository.candidate, repository.manifest) == (sha, 'ALREADY_PUBLISHED')
+
+
+def test_conflicting_reference_change_fails_without_push(repository):
+    other = advance(repository, path=pub.TARGETS[0], text='symbol|name\nOTHER|other\n')
+    with pytest.raises(pub.PublicationError, match='reference files changed'):
+        pub.publish(repository.candidate, repository.manifest)
+    assert call('rev-parse', 'refs/heads/main', cwd=repository.remote) == other
+
+
+def test_changed_generation_inputs_fail_closed(repository):
+    advance(repository, path='config/policy.csv', text='symbol\nCHANGED\n')
+    with pytest.raises(pub.PublicationError, match='generation inputs changed'):
+        pub.publish(repository.candidate, repository.manifest)
+
+
+def test_nonfastforward_race_refetches_and_preserves_change(repository, monkeypatch):
+    original = pub.git
+    race = []
+    def wrapped(*args, **kwargs):
+        if args[0] == 'push' and not race:
+            race.append(advance(repository))
+        return original(*args, **kwargs)
+    monkeypatch.setattr(pub, 'git', wrapped)
+    sha, status = pub.publish(repository.candidate, repository.manifest)
+    assert status == 'PUBLISHED' and len(race) == 1
+    call('merge-base', '--is-ancestor', race[0], sha, cwd=repository.root)
+    assert call('show', f'{sha}:README.md', cwd=repository.root) == 'concurrent'
+
+
+def test_failed_push_exhausts_bound_without_force_or_registry(repository, monkeypatch):
+    original = pub.git
+    pushes = []
+    def wrapped(*args, **kwargs):
+        if args[0] == 'push':
+            pushes.append(args)
+            assert not any('force' in str(a) or str(a).startswith('+') for a in args)
+            return SimpleNamespace(returncode=1, stdout='', stderr='failed')
+        return original(*args, **kwargs)
+    monkeypatch.setattr(pub, 'git', wrapped)
+    with pytest.raises(pub.PublicationError, match='publication failed'):
+        pub.publish(repository.candidate, repository.manifest, max_attempts=2)
+    assert len(pushes) == 2
+
+
+def test_workflows_share_group_and_artifact_precedes_publish():
+    build = yaml.load((ROOT / pub.WORKFLOW).read_text(), Loader=yaml.BaseLoader)
+    recovery = yaml.load((ROOT / pub.RECOVER_WORKFLOW).read_text(), Loader=yaml.BaseLoader)
+    assert list(build['on']) == ['schedule', 'workflow_dispatch']
+    assert list(recovery['on']) == ['workflow_dispatch']
+    assert build['concurrency']['group'] == recovery['concurrency']['group'] == 'options-universe'
+    assert build['concurrency']['cancel-in-progress'] == recovery['concurrency']['cancel-in-progress'] == 'false'
+    steps = build['jobs']['build-options-universe']['steps']
+    names = [x.get('name') for x in steps]
+    assert names.index(pub.STEP_BUILD) < names.index(pub.STEP_UPLOAD) < names.index(pub.STEP_PUBLISH)
+    recovery_steps = str(recovery['jobs']['recover']['steps'])
+    assert 'run_build_options_universe.py' not in recovery_steps
+    assert 'run_weekly_build_options_universe.py' not in recovery_steps
+
+
+def test_failed_publication_does_not_mark_registry(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(pub, 'refresh_main', lambda: None)
+    monkeypatch.setattr(pub, 'read_candidate', lambda *a: {'run_id':'100','run_attempt':'1'})
+    monkeypatch.setattr(pub, 'verify_source_and_supersession', lambda *a, **kw: None)
+    monkeypatch.setattr(pub, 'publish', lambda *a, **kw: (_ for _ in ()).throw(pub.PublicationError('failed')))
+    monkeypatch.setattr(pub, 'mark_success', lambda *a: calls.append('marked'))
+    monkeypatch.setenv('GH_TOKEN', 'test')
+    monkeypatch.setenv('GITHUB_RUN_ID', '100')
+    monkeypatch.setattr(pub.sys, 'argv', ['publish', 'publish', '--directory', str(tmp_path)])
+    with pytest.raises(SystemExit): pub.main()
+    assert calls == []
+
+
+def fake_source(manifest):
+    generated = datetime.fromisoformat(manifest['generated_at'])
+    stamp = lambda dt: dt.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    return {'id': int(manifest['run_id']), 'path': pub.WORKFLOW, 'head_branch': 'main',
+            'event': 'schedule', 'head_sha': manifest['checkout_sha'],
+            'run_attempt': int(manifest['run_attempt']), 'repository': {'full_name': 'owner/repo'},
+            'status': 'completed', 'updated_at': stamp(generated + timedelta(minutes=1))}, stamp(generated - timedelta(minutes=1))
+
+
+def test_recovery_rejects_newer_generation_even_if_queued_earlier(repository, monkeypatch):
+    source, start = fake_source(repository.manifest)
+    later_start = (datetime.fromisoformat(repository.manifest['generated_at']) + timedelta(seconds=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    later = {'id': 101, 'head_branch':'main', 'event':'schedule', 'status':'completed',
+             'updated_at':later_start, 'run_started_at':start, 'head_sha':repository.manifest['checkout_sha']}
+    def api(endpoint, token):
+        if endpoint == '/actions/runs/100': return source
+        if '/runs?' in endpoint: return {'workflow_runs':[source | {'updated_at':later_start}, later]}
+        raise AssertionError(endpoint)
+    def jobs(run_id, token):
+        if run_id == '100': return {pub.STEP_BUILD:{'conclusion':'success','started_at':start}, pub.STEP_UPLOAD:{'conclusion':'success'}}
+        return {pub.STEP_BUILD:{'conclusion':'success','started_at':later_start}, pub.STEP_UPLOAD:{'conclusion':'success'}}
+    monkeypatch.setenv('GITHUB_REPOSITORY','owner/repo')
+    monkeypatch.setattr(pub, 'github_json', api)
+    monkeypatch.setattr(pub, 'run_jobs', jobs)
+    with pytest.raises(pub.PublicationError, match='newer acquisition'):
+        pub.verify_source_and_supersession(repository.manifest, token='x', current_run='200', recovery=True)
+
+
+def test_later_guard_skip_does_not_supersede_candidate(repository, monkeypatch):
+    source, start = fake_source(repository.manifest)
+    later_start = (datetime.fromisoformat(repository.manifest['generated_at']) + timedelta(seconds=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    later = {'id':101,'head_branch':'main','event':'schedule','status':'completed','updated_at':later_start,
+             'head_sha':repository.manifest['checkout_sha']}
+    monkeypatch.setenv('GITHUB_REPOSITORY','owner/repo')
+    monkeypatch.setattr(pub, 'github_json', lambda endpoint, token: source if endpoint == '/actions/runs/100' else {'workflow_runs':[source, later]})
+    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token: ({pub.STEP_BUILD:{'conclusion':'success','started_at':start}, pub.STEP_UPLOAD:{'conclusion':'success'}} if run_id == '100' else {pub.STEP_BUILD:{'conclusion':'success','started_at':later_start}, pub.STEP_UPLOAD:{'conclusion':'skipped'}}))
+    pub.verify_source_and_supersession(repository.manifest, token='x', current_run='200', recovery=True)
+
+
+def test_source_run_provenance_and_attempt_mismatch_rejected(repository, monkeypatch):
+    source, _ = fake_source(repository.manifest)
+    source['run_attempt'] = 2
+    monkeypatch.setenv('GITHUB_REPOSITORY','owner/repo')
+    monkeypatch.setattr(pub, 'github_json', lambda *args: source)
+    with pytest.raises(pub.PublicationError, match='source run does not match'):
+        pub.verify_source_and_supersession(repository.manifest, token='x', current_run='200', recovery=True)
+
+
+def test_pending_uploaded_candidate_blocks_scheduled_reacquisition(monkeypatch):
+    now = datetime.now(timezone.utc)
+    recent = (now - timedelta(hours=1)).isoformat()
+    prior = {'id':100,'run_attempt':1,'head_branch':'main','event':'schedule','status':'completed','updated_at':recent}
+    monkeypatch.setattr(pub, 'workflow_runs', lambda name, token: iter([prior] if name.startswith('weekly_build') else []))
+    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token: {pub.STEP_UPLOAD:{'conclusion':'success'}, pub.STEP_PUBLISH:{'conclusion':'failure'}})
+    with pytest.raises(pub.PublicationError, match='awaits publication'):
+        pub.assert_no_pending_candidate(token='x', current_run='101', now=now)
+
+
+def test_verified_recovery_clears_pending_candidate(monkeypatch):
+    now = datetime.now(timezone.utc)
+    prior = {'id':100,'run_attempt':1,'head_branch':'main','event':'schedule','status':'completed','updated_at':now.isoformat()}
+    recovery = {'id':200,'head_branch':'main','event':'workflow_dispatch','status':'completed','conclusion':'success',
+                'head_sha':'a'*40,'display_title':'Weekly options recovery 100:1'}
+    monkeypatch.setattr(pub, 'workflow_runs', lambda name, token: iter([prior] if name.startswith('weekly_build') else [recovery]))
+    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token: ({pub.STEP_UPLOAD:{'conclusion':'success'}, pub.STEP_PUBLISH:{'conclusion':'failure'}} if run_id == '100' else {pub.STEP_RECOVER:{'conclusion':'success'}}))
+    monkeypatch.setattr(pub, 'git', lambda *a, **k: SimpleNamespace(returncode=0))
+    pub.assert_no_pending_candidate(token='x', current_run='101', now=now)
+
+
+def test_registry_mark_only_after_verified_publish(monkeypatch, tmp_path):
+    events = []
+    monkeypatch.setattr(pub, 'refresh_main', lambda: events.append('fetched'))
+    manifest={'run_id':'100','run_attempt':'1'}
+    monkeypatch.setattr(pub, 'read_candidate', lambda *a: manifest)
+    monkeypatch.setattr(pub, 'verify_source_and_supersession', lambda *a, **kw: events.append('verified'))
+    monkeypatch.setattr(pub, 'publish', lambda *a, **kw: (events.append('published') or ('a'*40, 'PUBLISHED')))
+    monkeypatch.setattr(pub, 'mark_success', lambda *a: events.append('marked'))
+    monkeypatch.setenv('GH_TOKEN','test')
+    monkeypatch.setenv('GITHUB_RUN_ID','100')
+    monkeypatch.setattr(pub.sys, 'argv', ['publish','publish','--directory',str(tmp_path)])
+    pub.main()
+    assert events == ['fetched','verified','published','marked']
+
+
+def test_ambiguous_push_response_rechecks_remote_without_duplicate_commit(repository, monkeypatch):
+    original = pub.git
+    pushes = []
+    def wrapped(*args, **kwargs):
+        if args[0] == 'push':
+            pushes.append(args)
+            result = original(*args, **kwargs)
+            assert result.returncode == 0
+            return SimpleNamespace(returncode=1, stdout='', stderr='response lost')
+        return original(*args, **kwargs)
+    monkeypatch.setattr(pub, 'git', wrapped)
+    sha, disposition = pub.publish(repository.candidate, repository.manifest)
+    assert disposition == 'ALREADY_PUBLISHED' and len(pushes) == 1
+    assert call('rev-parse', 'refs/heads/main', cwd=repository.remote) == sha
+
+
+def test_racing_reference_change_after_rejected_push_fails_closed(repository, monkeypatch):
+    original = pub.git
+    race = []
+    def wrapped(*args, **kwargs):
+        if args[0] == 'push' and not race:
+            race.append(advance(repository, path=pub.TARGETS[0], text='symbol|name\nOTHER|other\n'))
+        return original(*args, **kwargs)
+    monkeypatch.setattr(pub, 'git', wrapped)
+    with pytest.raises(pub.PublicationError, match='reference files changed'):
+        pub.publish(repository.candidate, repository.manifest)
+    assert call('rev-parse', 'refs/heads/main', cwd=repository.remote) == race[0]
+
+
+def test_registry_conditional_retry_preserves_concurrent_job_update(monkeypatch, tmp_path):
+    import pandas as pd
+    from core import storage, guard
+    p = tmp_path / 'registry.parquet'
+    original = pd.DataFrame([{'job':'stocks_eod','active':'Yes','last_execution':'2026-01-01T00:00:00+00:00','check_window_hours':20},
+                             {'job':'weekly_build_options_universe','active':'Yes','last_execution':'2026-01-01T00:00:00+00:00','check_window_hours':24}])
+    original.to_parquet(p, index=False)
+    monkeypatch.setattr(guard, '_execution_registry_path', lambda: p)
+    real_write = storage.compare_and_swap_bytes
+    calls = []
+    def concurrent(path, revision, data, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            newer = pd.read_parquet(p)
+            newer.loc[newer.job.eq('stocks_eod'), 'last_execution'] = '2026-01-02T00:00:00+00:00'
+            newer.to_parquet(p, index=False)
+            raise storage.StoragePreconditionFailed('revision changed')
+        return real_write(path, revision, data, **kwargs)
+    monkeypatch.setattr(storage, 'compare_and_swap_bytes', concurrent)
+    pub.mark_success({'generated_at':'2026-01-03T00:00:00+00:00'})
+    result = pd.read_parquet(p).set_index('job')
+    assert len(calls) == 2
+    assert result.loc['stocks_eod','last_execution'] == '2026-01-02T00:00:00+00:00'
+    assert result.loc['weekly_build_options_universe','last_execution'] == '2026-01-03T00:00:00+00:00'
+
+
+def test_registry_later_success_is_not_overwritten(monkeypatch, tmp_path):
+    import pandas as pd
+    from core import guard
+    p = tmp_path / 'registry.parquet'
+    pd.DataFrame([{'job':'weekly_build_options_universe','active':'Yes',
+                   'last_execution':'2026-01-05T00:00:00+00:00','check_window_hours':24}]).to_parquet(p,index=False)
+    monkeypatch.setattr(guard, '_execution_registry_path', lambda: p)
+    with pytest.raises(pub.PublicationError, match='later execution'):
+        pub.mark_success({'generated_at':'2026-01-03T00:00:00+00:00'})
+    assert pd.read_parquet(p).iloc[0]['last_execution'] == '2026-01-05T00:00:00+00:00'
+
+
+def test_artifact_identity_mismatch_does_not_publish(monkeypatch, tmp_path):
+    monkeypatch.setattr(pub, 'read_candidate', lambda *a: {'run_id':'100','run_attempt':'1'})
+    monkeypatch.setattr(pub, 'publish', lambda *a: pytest.fail('published'))
+    monkeypatch.setenv('SOURCE_RUN_ID','101')
+    monkeypatch.setenv('SOURCE_RUN_ATTEMPT','1')
+    monkeypatch.setattr(pub.sys, 'argv', ['publish','publish','--recovery','--directory',str(tmp_path)])
+    with pytest.raises(SystemExit): pub.main()
+
+
+def test_unfinished_newer_acquisition_fails_closed(repository, monkeypatch):
+    source, start = fake_source(repository.manifest)
+    newer = {'id':101,'head_branch':'main','event':'schedule','status':'in_progress'}
+    monkeypatch.setenv('GITHUB_REPOSITORY','owner/repo')
+    monkeypatch.setattr(pub, 'github_json', lambda endpoint, token: source if endpoint == '/actions/runs/100' else {'workflow_runs':[newer]})
+    monkeypatch.setattr(pub, 'run_jobs', lambda *args: {pub.STEP_BUILD:{'conclusion':'success','started_at':start},pub.STEP_UPLOAD:{'conclusion':'success'}})
+    with pytest.raises(pub.PublicationError, match='active or ambiguous'):
+        pub.verify_source_and_supersession(repository.manifest, token='x', current_run='200', recovery=True)
+
+
+def test_unverified_later_run_or_missing_history_fails_closed(repository, monkeypatch):
+    source, start = fake_source(repository.manifest)
+    later = {'id':101,'head_branch':'main','event':'schedule','status':'completed',
+             'updated_at':(datetime.now(timezone.utc)+timedelta(minutes=1)).strftime('%Y-%m-%dT%H:%M:%SZ')}
+    monkeypatch.setenv('GITHUB_REPOSITORY','owner/repo')
+    monkeypatch.setattr(pub, 'github_json', lambda endpoint, token: source if endpoint == '/actions/runs/100' else {'workflow_runs':[later]})
+    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token: ({pub.STEP_BUILD:{'conclusion':'success','started_at':start},pub.STEP_UPLOAD:{'conclusion':'success'}} if run_id == '100' else {}))
+    with pytest.raises(pub.PublicationError, match='ordering'):
+        pub.verify_source_and_supersession(repository.manifest, token='x', current_run='200', recovery=True)
+
+
+def test_failed_registry_mark_leaves_publication_recoverable_without_claiming_success(monkeypatch, tmp_path, capsys):
+    events=[]
+    monkeypatch.setattr(pub, 'refresh_main', lambda: None)
+    monkeypatch.setattr(pub, 'read_candidate', lambda *a: {'run_id':'100','run_attempt':'1'})
+    monkeypatch.setattr(pub, 'verify_source_and_supersession', lambda *a, **kw: None)
+    monkeypatch.setattr(pub, 'publish', lambda *a, **kw: ('a'*40,'PUBLISHED'))
+    monkeypatch.setattr(pub, 'mark_success', lambda *a: (_ for _ in ()).throw(pub.PublicationError('marker unconfirmed')))
+    monkeypatch.setenv('GH_TOKEN','test');monkeypatch.setenv('GITHUB_RUN_ID','100')
+    monkeypatch.setattr(pub.sys,'argv',['publish','publish','--directory',str(tmp_path)])
+    with pytest.raises(SystemExit): pub.main()
+    output=capsys.readouterr()
+    assert '[PUBLISHED]' in output.out and '[REGISTRY]' not in output.out
+
+
+def test_queued_same_group_acquisition_does_not_block_current_publish(repository, monkeypatch):
+    source, start = fake_source(repository.manifest)
+    queued = {'id':101,'head_branch':'main','event':'schedule','status':'queued'}
+    monkeypatch.setenv('GITHUB_REPOSITORY','owner/repo')
+    monkeypatch.setattr(pub, 'github_json', lambda endpoint, token: source if endpoint == '/actions/runs/100' else {'workflow_runs':[queued]})
+    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token: {pub.STEP_BUILD:{'conclusion':'success','started_at':start}, pub.STEP_UPLOAD:{'conclusion':'success'}})
+    pub.verify_source_and_supersession(repository.manifest, token='x', current_run='100', recovery=False)
+
+
+def test_queued_same_group_acquisition_does_not_block_current_prebuild(monkeypatch):
+    queued = {'id':101,'head_branch':'main','event':'schedule','status':'queued'}
+    monkeypatch.setattr(pub, 'workflow_runs', lambda name, token: iter([queued]))
+    monkeypatch.setattr(pub, 'run_jobs', lambda *args: pytest.fail('queued job has not run'))
+    pub.assert_no_pending_candidate(token='x', current_run='100')
+
+
+def test_symlinked_artifact_directory_fails_closed(repository):
+    artifact_ref = repository.candidate / 'ref'
+    moved = repository.tmp / 'moved-ref'
+    artifact_ref.rename(moved)
+    artifact_ref.symlink_to(moved, target_is_directory=True)
+    with pytest.raises(pub.PublicationError, match='corrupt'):
+        pub.read_candidate(repository.candidate)
+
+
+def test_pending_candidate_is_not_cleared_by_failed_or_wrong_recovery(monkeypatch):
+    now = datetime.now(timezone.utc)
+    prior = {'id':100,'run_attempt':1,'head_branch':'main','event':'schedule','status':'completed','updated_at':now.isoformat()}
+    wrong = {'id':200,'head_branch':'main','event':'workflow_dispatch','status':'completed','conclusion':'success',
+             'head_sha':'a'*40,'display_title':'Weekly options recovery 100:2'}
+    monkeypatch.setattr(pub, 'workflow_runs', lambda name, token: iter([prior] if name.startswith('weekly_build') else [wrong]))
+    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token: ({pub.STEP_UPLOAD:{'conclusion':'success'}, pub.STEP_PUBLISH:{'conclusion':'failure'}} if run_id == '100' else {pub.STEP_RECOVER:{'conclusion':'success'}}))
+    monkeypatch.setattr(pub, 'git', lambda *a, **kw: SimpleNamespace(returncode=0))
+    with pytest.raises(pub.PublicationError, match='awaits publication'):
+        pub.assert_no_pending_candidate(token='x', current_run='101', now=now)
+
+
+def test_insufficient_github_history_fails_closed(monkeypatch):
+    monkeypatch.setattr(pub, 'github_json', lambda endpoint, token: {})
+    with pytest.raises(pub.PublicationError, match='cannot verify prior candidates'):
+        list(pub.workflow_runs('weekly_build_options_universe.yml', 'token'))

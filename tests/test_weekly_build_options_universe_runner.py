@@ -35,7 +35,7 @@ def test_scheduled_guard_skip_is_reported_as_skip(monkeypatch, capsys):
 
     output = capsys.readouterr().out
     assert "[SKIP] options universe build was not executed." in output
-    assert "[OK] options universe build completed." not in output
+    assert "[BUILT] options universe validated; publication pending." not in output
 
 
 def test_scheduled_execution_is_reported_as_success(monkeypatch, capsys):
@@ -46,7 +46,7 @@ def test_scheduled_execution_is_reported_as_success(monkeypatch, capsys):
 
     runner.main()
 
-    assert "[OK] options universe build completed." in capsys.readouterr().out
+    assert "[BUILT] options universe validated; publication pending." in capsys.readouterr().out
 
 
 def test_non_sunday_skip_uses_defined_date_and_does_not_call_guard(monkeypatch, capsys):
@@ -79,3 +79,28 @@ def test_manual_dispatch_preserves_registry_bypass(monkeypatch):
     assert observed["job_name"] == runner.JOB_NAME
     assert observed["fn"] is runner.run_profile
     assert observed["bypass_registry"] is True
+    assert observed["mark_on_success"] is False
+
+
+def test_no_new_candidate_fails_without_reusing_previous_files(monkeypatch):
+    import subprocess
+    monkeypatch.setattr(runner.subprocess, 'run', lambda *args, **kw: subprocess.CompletedProcess(args[0], 0))
+    monkeypatch.setattr(runner, 'validate_options_universe', lambda *a: (_ for _ in ()).throw(AssertionError('should not validate old files')))
+    import pytest
+    with pytest.raises(RuntimeError, match='produced no candidate'):
+        runner.run_profile()
+
+
+def test_validated_candidate_requires_receipt(monkeypatch):
+    import subprocess
+    import os
+    events = []
+    def fake_run(command, check):
+        Path(os.environ['OPTIONS_BUILD_RECEIPT']).write_text('built\n')
+        events.append('built')
+        return subprocess.CompletedProcess(command, 0)
+    monkeypatch.setattr(runner.subprocess, 'run', fake_run)
+    monkeypatch.setattr(runner, 'validate_options_universe', lambda *a: events.append('validated'))
+    runner.run_profile()
+    assert events == ['built', 'validated']
+    assert 'OPTIONS_BUILD_RECEIPT' not in os.environ
