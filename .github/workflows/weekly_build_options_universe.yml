@@ -3,7 +3,12 @@ name: Weekly – Build Options Universe
 on:
   schedule:
     - cron: "30 6-8 * * 0"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      force_refresh:
+        description: Explicitly request another acquisition in the current publication week
+        type: boolean
+        default: false
 
 # Shared with the publication-only recovery workflow. GitHub may replace an
 # older pending run in a concurrency group; uploaded artifacts remain available.
@@ -53,6 +58,7 @@ jobs:
         id: prebuild
         env:
           GH_TOKEN: ${{ github.token }}
+          FORCE_REFRESH: ${{ inputs.force_refresh }}
         run: python .github/scripts/weekly_options_publication.py prebuild
       - name: Build weekly options candidate
         if: steps.prebuild.outputs.skip != 'true'

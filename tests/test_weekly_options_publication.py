@@ -47,6 +47,7 @@ def repository(tmp_path, monkeypatch):
         (work / p).write_text('symbol|name\nNEW|new\n' if p.endswith('.txt') else 'symbol,name\nNEW,new\n')
     candidate = tmp_path / 'artifact'
     manifest = pub.capture(candidate, '100', '1')
+    manifest['generation_started_at'] = manifest['generated_at']
     return SimpleNamespace(root=work, remote=remote, candidate=candidate, manifest=manifest, tmp=tmp_path)
 
 
@@ -583,3 +584,123 @@ def test_newer_successful_build_with_failed_capture_blocks_old_recovery(reposito
     monkeypatch.setattr(pub, 'run_jobs', jobs)
     with pytest.raises(pub.PublicationError, match='newer acquisition'):
         pub.verify_source_and_supersession(repository.manifest, token='x', current_run='200', recovery=True)
+
+
+@pytest.mark.parametrize(('elapsed', 'protected'), [
+    (timedelta(hours=25), True),
+    (timedelta(days=3), True),
+    (timedelta(days=7), False),
+])
+def test_receipt_cycle_survives_lost_registry_marker(repository, monkeypatch, elapsed, protected):
+    from core import guard
+    import pandas as pd
+    receipt = repository.tmp / 'receipt.json'
+    monkeypatch.setattr(pub, 'receipt_path', lambda: receipt)
+    started = datetime(2026, 12, 27, 12, tzinfo=timezone.utc)  # Sunday in New York
+    repository.manifest['generated_at'] = started.isoformat()
+    repository.manifest['generation_started_at'] = started.isoformat()
+    commit, _ = pub.publish(repository.candidate, repository.manifest)
+    pub.write_receipt(repository.manifest, {'id': 10001, 'name': 'weekly-options-candidate-100-1'}, commit)
+    registry = repository.tmp / 'registry.parquet'
+    pd.DataFrame([{'job': 'weekly_build_options_universe', 'last_execution': '2000-01-01T00:00:00Z'}]).to_parquet(registry)
+    monkeypatch.setattr(guard, '_execution_registry_path', lambda: registry)
+    assert pub.recently_published(now=started + elapsed) is protected
+
+
+def test_delayed_build_does_not_claim_the_following_week(repository, monkeypatch):
+    monkeypatch.setattr(pub, 'receipt_path', lambda: repository.tmp / 'receipt.json')
+    start = datetime(2026, 12, 26, 20, tzinfo=timezone.utc)  # Saturday NY
+    generated = datetime(2026, 12, 27, 12, tzinfo=timezone.utc)  # Sunday NY
+    repository.manifest['generation_started_at'] = start.isoformat()
+    repository.manifest['generated_at'] = generated.isoformat()
+    commit, _ = pub.publish(repository.candidate, repository.manifest)
+    pub.write_receipt(repository.manifest, {'id': 10001, 'name': 'weekly-options-candidate-100-1'}, commit)
+    assert not pub.recently_published(now=generated + timedelta(hours=1))
+
+
+def test_same_cycle_changed_reference_fails_closed_after_three_days(repository, monkeypatch):
+    monkeypatch.setattr(pub, 'receipt_path', lambda: repository.tmp / 'receipt.json')
+    start = datetime(2026, 12, 27, 12, tzinfo=timezone.utc)
+    repository.manifest['generation_started_at'] = repository.manifest['generated_at'] = start.isoformat()
+    commit, _ = pub.publish(repository.candidate, repository.manifest)
+    pub.write_receipt(repository.manifest, {'id': 10001, 'name': 'weekly-options-candidate-100-1'}, commit)
+    advance(repository, path=pub.TARGETS[0], text='symbol|name\nOTHER|other\n')
+    with pytest.raises(pub.PublicationError, match='does not match'):
+        pub.recently_published(now=start + timedelta(days=3))
+    assert not pub.recently_published(now=start + timedelta(days=7))
+
+
+def test_new_york_cycle_respects_dst_and_sunday_boundary():
+    assert str(pub.weekly_cycle(datetime(2026, 3, 8, 4, 59, tzinfo=timezone.utc))) == '2026-03-01'
+    assert str(pub.weekly_cycle(datetime(2026, 3, 8, 5, 0, tzinfo=timezone.utc))) == '2026-03-08'
+    assert str(pub.weekly_cycle(datetime(2026, 11, 1, 3, 59, tzinfo=timezone.utc))) == '2026-10-25'
+    assert str(pub.weekly_cycle(datetime(2026, 11, 1, 4, 0, tzinfo=timezone.utc))) == '2026-11-01'
+
+
+@pytest.mark.parametrize('failure', ['receipt', 'registry'])
+def test_recovery_after_push_failure_boundaries_is_idempotent(repository, monkeypatch, failure):
+    receipt = repository.tmp / 'receipt.json'
+    monkeypatch.setattr(pub, 'receipt_path', lambda: receipt)
+    monkeypatch.setattr(pub, 'read_candidate', lambda *a: repository.manifest)
+    monkeypatch.setattr(pub, 'verify_source_and_supersession', lambda *a, **kw: {'id': 10001, 'name': 'weekly-options-candidate-100-1'})
+    monkeypatch.setenv('GH_TOKEN', 'test'); monkeypatch.setenv('GITHUB_RUN_ID', '100')
+    monkeypatch.setenv('SOURCE_ARTIFACT_ID', '10001')
+    monkeypatch.setattr(pub.sys, 'argv', ['publish', 'publish', '--directory', str(repository.candidate)])
+    real_receipt = pub.write_receipt
+    calls = []
+    def receipt_write(*args):
+        calls.append('receipt')
+        if failure == 'receipt' and calls.count('receipt') == 1:
+            raise pub.PublicationError('receipt unavailable')
+        return real_receipt(*args)
+    def mark(*args):
+        calls.append('registry')
+        if failure == 'registry' and calls.count('registry') == 1:
+            raise pub.PublicationError('registry unavailable')
+    monkeypatch.setattr(pub, 'write_receipt', receipt_write)
+    monkeypatch.setattr(pub, 'mark_success', mark)
+    with pytest.raises(SystemExit): pub.main()
+    committed = call('rev-parse', 'refs/heads/main', cwd=repository.remote)
+    first_receipt = receipt.read_bytes() if receipt.exists() else None
+    pub.main()
+    assert call('rev-parse', 'refs/heads/main', cwd=repository.remote) == committed
+    assert receipt.is_file() and (first_receipt is None or receipt.read_bytes() == first_receipt)
+    assert calls[-1] == 'registry'
+
+
+@pytest.mark.parametrize(('event', 'force', 'skip'), [
+    ('workflow_dispatch', 'false', True),
+    ('workflow_dispatch', 'true', False),
+    ('schedule', 'true', True),
+])
+def test_explicit_manual_force_is_the_only_same_cycle_override(monkeypatch, tmp_path, event, force, skip):
+    output = tmp_path / 'output'
+    monkeypatch.setattr(pub, 'assert_no_pending_candidate', lambda **kwargs: None)
+    monkeypatch.setattr(pub, 'recently_published', lambda: True)
+    monkeypatch.setenv('GH_TOKEN', 'test'); monkeypatch.setenv('GITHUB_RUN_ID', '100')
+    monkeypatch.setenv('GITHUB_EVENT_NAME', event); monkeypatch.setenv('FORCE_REFRESH', force)
+    monkeypatch.setenv('GITHUB_OUTPUT', str(output))
+    monkeypatch.setattr(pub.sys, 'argv', ['publication', 'prebuild'])
+    pub.main()
+    assert output.exists() is skip
+
+
+def test_manual_force_does_not_bypass_pending_candidate(monkeypatch):
+    monkeypatch.setattr(pub, 'assert_no_pending_candidate', lambda **kwargs: (_ for _ in ()).throw(pub.PublicationError('pending')))
+    monkeypatch.setattr(pub, 'recently_published', lambda: pytest.fail('pending must be checked first'))
+    monkeypatch.setenv('GH_TOKEN', 'test'); monkeypatch.setenv('GITHUB_RUN_ID', '100')
+    monkeypatch.setenv('GITHUB_EVENT_NAME', 'workflow_dispatch'); monkeypatch.setenv('FORCE_REFRESH', 'true')
+    monkeypatch.setattr(pub.sys, 'argv', ['publication', 'prebuild'])
+    with pytest.raises(SystemExit): pub.main()
+
+
+def test_failed_or_delayed_schedules_do_not_make_old_receipt_current(repository, monkeypatch):
+    monkeypatch.setattr(pub, 'receipt_path', lambda: repository.tmp / 'receipt.json')
+    start = datetime(2026, 12, 27, 12, tzinfo=timezone.utc)
+    repository.manifest['generation_started_at'] = repository.manifest['generated_at'] = start.isoformat()
+    commit, _ = pub.publish(repository.candidate, repository.manifest)
+    pub.write_receipt(repository.manifest, {'id': 10001, 'name': 'weekly-options-candidate-100-1'}, commit)
+    # A failed following Sunday creates no new receipt; delayed attempts that
+    # week, and the following Sunday's schedule, still require a refresh.
+    for elapsed in (timedelta(days=7, hours=2), timedelta(days=8), timedelta(days=14)):
+        assert not pub.recently_published(now=start + elapsed)

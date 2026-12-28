@@ -79,13 +79,21 @@ publisher conditionally creates or updates the independent object
 run, attempt, immutable artifact ID, generation time, published commit and four
 file hashes. It never relies on a shared parquet read/modify/write. A bounded
 ETag conditional update refuses older or conflicting generations. The prebuild
-guard reads this receipt and, for 24 hours after generation, skips acquisition
-only after confirming that the recorded commit is an ancestor of current main
-and all four current files match. Malformed, inaccessible or conflicting recent
-receipts fail closed. This 24-hour protection applies to both manual and scheduled
-builds; use publication-only recovery for a failed publication. Receipt freshness
-matches the existing default guard window. A stale shared-registry overwrite
-cannot by itself trigger another acquisition during this window.
+guard groups publications into New York Sunday-through-Saturday calendar weeks,
+based on the source build step's verified start timestamp, and skips acquisition
+for the same week only after confirming that the recorded commit is an ancestor
+of current main and all four current files match. A delayed build that started
+in an earlier week cannot suppress the next week's refresh. A previous-week
+receipt allows normal acquisition; the existing registry guard and Sunday
+schedule still apply. A confirmed absent receipt allows bootstrap. A malformed,
+inaccessible or conflicting current-week receipt fails closed.
+
+The normal manual dispatch also respects this weekly guard. To request a new
+same-week acquisition deliberately, an operator may set `force_refresh: true`
+on the manual weekly workflow. This does not bypass pending-candidate, receipt
+integrity, publication-conflict or registry-success checks. A scheduled run
+cannot use this override. A stale shared-registry overwrite alone cannot trigger
+another acquisition for the already published weekly cycle.
 
 Only after the receipt is durable does the publisher update the weekly registry
 timestamp to the candidate generation time. A local weekly-only bounded compare-and-swap
@@ -109,21 +117,37 @@ successful publication. Do not manually reset registry state or bypass checks.
 
 ## IAM prerequisite and read-only investigation
 
-The existing weekly credentials need `s3:GetObject` and conditional
-`s3:PutObject` on both `data/_runs/execution_registry.parquet` and
-`data/_runs/weekly_options_publication_receipt.json`, plus applicable KMS
-decrypt and encrypt/data-key permissions when required by bucket configuration.
-A missing receipt must be distinguishable from access denied: S3 may return 403
-instead of 404 without suitable `s3:ListBucket` permission. Policy and IAM
-simulation can be reviewed read-only, but do not prove every bucket-policy,
-KMS, object-specific condition, or live conditional operation. The prior EOD
-attempt-prefix preflight does not verify either object.
+The existing weekly AWS principal needs the following, subject to effective
+identity policies, bucket policies, permission boundaries, SCPs and KMS policy:
+
+- `s3:GetObject` (also authorizes object HEAD) and conditional `s3:PutObject` on
+  `arn:aws:s3:::stock-intel-data-prod/data/_runs/execution_registry.parquet`.
+- `s3:GetObject` and conditional `s3:PutObject` on
+  `arn:aws:s3:::stock-intel-data-prod/data/_runs/weekly_options_publication_receipt.json`.
+- Missing-object detection may require `s3:ListBucket` on
+  `arn:aws:s3:::stock-intel-data-prod`, restricted as appropriate to the exact
+  relevant keys/prefix. Without effective bucket listing, a missing object can
+  return 403 instead of 404; the conditional storage code fails closed on 403.
+  The existing registry guard also uses s3fs existence checks and parquet reads,
+  whose effective HEAD/list/read permissions must be reviewed.
+- If SSE-KMS applies, effective `kms:Decrypt` for reads and
+  `kms:GenerateDataKey` for writes are required on the actual configured key;
+  key policy, grants, encryption context, bucket keys and any additional KMS
+  conditions must also permit the operation. No SSE-KMS configuration is assumed.
+
+For each object, the protocol is `GetObject` (bytes plus ETag), then
+`PutObject` with `If-Match` set to that exact ETag. Creation when absent uses
+`If-None-Match: *`; 409/412 causes bounded re-read/retry, not an unconditional
+write. No delete operation is needed. The receipt is a separate key; the registry
+remains shared with older unconditional writers. The prior EOD attempt-prefix
+preflight did not test these object ARNs or their conditions.
 
 Before rollout, an administrator should inspect effective identity, bucket and
 KMS policies and determine whether missing-object detection and both conditional
 operations are allowed. If a live protocol test remains necessary, seek
 separate authorization for a manual-only preflight using a single unique test
-key under `data/_runs/`, with read, conditional create, read, conditional update,
+key such as `data/_runs/preflight_weekly_publication/<random-id>`, with read,
+conditional create, read, conditional update,
 stale-ETag rejection and integrity verification. Do not touch either live key,
 do not delete the test object without separate authorization, and recognize that
 a test-key success does not prove object-specific policy conditions.
@@ -136,5 +160,5 @@ Actions history is unavailable, or the target files or source change, recovery
 fails closed and requires review. A crash before artifact upload cannot be
 recovered. A stale non-cooperating shared-registry writer can still erase the
 weekly marker, but the independent receipt continues to protect against
-reacquisition while it is fresh and matches main. It does not repair other
-workflows' registry rows or guarantee protection after the 24-hour window.
+reacquisition in its publication week while it matches main. It does not repair
+other workflows' registry rows; the next New York Sunday starts a new cycle.

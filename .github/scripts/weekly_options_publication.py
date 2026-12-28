@@ -17,6 +17,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -198,6 +199,9 @@ def verify_source_and_supersession(manifest, *, token, current_run, recovery):
         generated = datetime.fromisoformat(manifest["generated_at"])
         if generated < started - timedelta(minutes=5):
             raise PublicationError("candidate predates its source build")
+        if started.utcoffset() is None:
+            raise PublicationError("source build timestamp has no timezone")
+        manifest["generation_started_at"] = started.isoformat()
         if source.get("status") == "completed":
             completed = datetime.fromisoformat(source["updated_at"].replace("Z", "+00:00"))
             if generated > completed + timedelta(minutes=5):
@@ -370,10 +374,17 @@ def receipt_path():
     return DATA / "_runs" / "weekly_options_publication_receipt.json"
 
 
+def weekly_cycle(instant):
+    """Return the Sunday starting this instant's New York publication week."""
+    local_date = instant.astimezone(ZoneInfo("America/New_York")).date()
+    return local_date - timedelta(days=(local_date.weekday() + 1) % 7)
+
+
 def write_receipt(manifest, artifact, commit, *, max_attempts=3):
     from core import storage
-    new = {"schema": 1, "run_id": manifest["run_id"], "run_attempt": manifest["run_attempt"],
+    new = {"schema": 2, "run_id": manifest["run_id"], "run_attempt": manifest["run_attempt"],
            "artifact": artifact, "generated_at": manifest["generated_at"], "commit": commit,
+           "generation_started_at": manifest["generation_started_at"],
            "files": {p: manifest["files"][p]["sha256"] for p in TARGETS}}
     payload = json.dumps(new, sort_keys=True).encode()
     for _ in range(max_attempts):
@@ -384,7 +395,7 @@ def write_receipt(manifest, artifact, commit, *, max_attempts=3):
                 old_time = datetime.fromisoformat(previous["generated_at"])
                 new_time = datetime.fromisoformat(new["generated_at"])
                 same_candidate = all(previous.get(k) == new[k] for k in
-                                     ("schema", "run_id", "run_attempt", "artifact", "generated_at", "files"))
+                                     ("schema", "run_id", "run_attempt", "artifact", "generated_at", "generation_started_at", "files"))
                 if same_candidate:
                     return
                 if old_time >= new_time:
@@ -407,8 +418,10 @@ def recently_published(*, now=None):
     try:
         receipt = json.loads(stored.data)
         generated = datetime.fromisoformat(receipt["generated_at"])
+        started = datetime.fromisoformat(receipt["generation_started_at"])
         artifact = receipt["artifact"]
-        if (generated.utcoffset() is None or receipt["schema"] != 1
+        if (generated.utcoffset() is None or started.utcoffset() is None or receipt["schema"] != 2
+                or started > generated + timedelta(minutes=5)
                 or set(receipt["files"]) != set(TARGETS)
                 or not RUN.fullmatch(receipt["run_id"]) or not RUN.fullmatch(receipt["run_attempt"])
                 or not isinstance(artifact["id"], int) or artifact["id"] <= 0
@@ -419,7 +432,9 @@ def recently_published(*, now=None):
         now = now or datetime.now(timezone.utc)
         if generated > now + timedelta(minutes=5):
             raise ValueError()
-        if now - generated >= timedelta(hours=24):
+        if weekly_cycle(started) > weekly_cycle(now):
+            raise ValueError()
+        if weekly_cycle(started) < weekly_cycle(now):
             return False
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise PublicationError("publication receipt is malformed") from exc
@@ -496,14 +511,16 @@ def main():
     try:
         if args.mode == "prebuild":
             assert_no_pending_candidate(token=os.environ["GH_TOKEN"], current_run=os.environ["GITHUB_RUN_ID"])
-            if recently_published():
+            published = recently_published()
+            force = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and os.environ.get("FORCE_REFRESH", "").lower() == "true"
+            if published and not force:
                 output = os.environ.get("GITHUB_OUTPUT")
                 if output:
                     with open(output, "a") as stream:
                         stream.write("skip=true\n")
-                print("[PREBUILD] verified recent publication; acquisition skipped")
+                print("[PREBUILD] verified this week's publication; acquisition skipped")
             else:
-                print("[PREBUILD] no retained candidate awaiting publication")
+                print("[PREBUILD] no retained candidate awaiting publication; acquisition permitted")
             return
         if args.directory is None:
             raise PublicationError("candidate directory is required")
