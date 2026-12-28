@@ -50,16 +50,19 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
       - name: Check for an unpublished candidate
+        id: prebuild
         env:
           GH_TOKEN: ${{ github.token }}
         run: python .github/scripts/weekly_options_publication.py prebuild
       - name: Build weekly options candidate
+        if: steps.prebuild.outputs.skip != 'true'
         id: build
         run: python .github/scripts/run_weekly_build_options_universe.py
       - name: Capture manifest and all four reference files
         if: steps.build.outputs.built == 'true'
         run: python .github/scripts/weekly_options_publication.py capture --directory "$RUNNER_TEMP/weekly-options-candidate"
       - name: Upload generated candidate
+        id: upload
         if: steps.build.outputs.built == 'true'
         uses: actions/upload-artifact@v4
         with:
@@ -71,4 +74,5 @@ jobs:
         if: steps.build.outputs.built == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
         run: python .github/scripts/weekly_options_publication.py publish --directory "$RUNNER_TEMP/weekly-options-candidate"

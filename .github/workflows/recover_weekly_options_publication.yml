@@ -1,5 +1,5 @@
 name: Recover Weekly Options Publication
-run-name: "Weekly options recovery ${{ inputs.source_run_id }}:${{ inputs.source_run_attempt }}"
+run-name: "Weekly options recovery ${{ inputs.source_run_id }}:${{ inputs.source_run_attempt }}:${{ inputs.source_artifact_id }}"
 on:
   workflow_dispatch:
     inputs:
@@ -9,6 +9,10 @@ on:
         type: string
       source_run_attempt:
         description: Original run attempt number
+        required: true
+        type: string
+      source_artifact_id:
+        description: Immutable artifact ID from the upload step
         required: true
         type: string
 concurrency:
@@ -31,6 +35,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       SOURCE_RUN_ID: ${{ inputs.source_run_id }}
       SOURCE_RUN_ATTEMPT: ${{ inputs.source_run_attempt }}
+      SOURCE_ARTIFACT_ID: ${{ inputs.source_artifact_id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,7 +48,7 @@ jobs:
         run: pip install -r requirements.txt
       - name: Validate run inputs
         run: |
-          [[ "$SOURCE_RUN_ID" =~ ^[1-9][0-9]*$ && "$SOURCE_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          [[ "$SOURCE_RUN_ID" =~ ^[1-9][0-9]*$ && "$SOURCE_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ && "$SOURCE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
       - name: Download retained candidate
         uses: actions/download-artifact@v4
         with:

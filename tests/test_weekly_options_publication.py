@@ -14,6 +14,12 @@ pub = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pub)
 
 
+@pytest.fixture(autouse=True)
+def fake_artifact_identity(monkeypatch):
+    monkeypatch.setattr(pub, 'artifact_identity', lambda run_id, attempt, token: {
+        'name': f'weekly-options-candidate-{run_id}-{attempt}', 'id': int(run_id) * 100 + int(attempt)})
+
+
 def call(*args, cwd):
     return subprocess.run(['git', *map(str, args)], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
@@ -153,7 +159,8 @@ def test_failed_publication_does_not_mark_registry(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(pub, 'refresh_main', lambda: None)
     monkeypatch.setattr(pub, 'read_candidate', lambda *a: {'run_id':'100','run_attempt':'1'})
-    monkeypatch.setattr(pub, 'verify_source_and_supersession', lambda *a, **kw: None)
+    monkeypatch.setattr(pub, 'verify_source_and_supersession', lambda *a, **kw: {'id': 1})
+    monkeypatch.setenv('SOURCE_ARTIFACT_ID','1')
     monkeypatch.setattr(pub, 'publish', lambda *a, **kw: (_ for _ in ()).throw(pub.PublicationError('failed')))
     monkeypatch.setattr(pub, 'mark_success', lambda *a: calls.append('marked'))
     monkeypatch.setenv('GH_TOKEN', 'test')
@@ -175,13 +182,13 @@ def fake_source(manifest):
 def test_recovery_rejects_newer_generation_even_if_queued_earlier(repository, monkeypatch):
     source, start = fake_source(repository.manifest)
     later_start = (datetime.fromisoformat(repository.manifest['generated_at']) + timedelta(seconds=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
-    later = {'id': 101, 'head_branch':'main', 'event':'schedule', 'status':'completed',
+    later = {'id': 101, 'run_attempt':1, 'head_branch':'main', 'event':'schedule', 'status':'completed',
              'updated_at':later_start, 'run_started_at':start, 'head_sha':repository.manifest['checkout_sha']}
     def api(endpoint, token):
-        if endpoint == '/actions/runs/100': return source
+        if endpoint == '/actions/runs/100/attempts/1': return source
         if '/runs?' in endpoint: return {'workflow_runs':[source | {'updated_at':later_start}, later]}
         raise AssertionError(endpoint)
-    def jobs(run_id, token):
+    def jobs(run_id, token, attempt=None):
         if run_id == '100': return {pub.STEP_BUILD:{'conclusion':'success','started_at':start}, pub.STEP_UPLOAD:{'conclusion':'success'}}
         return {pub.STEP_BUILD:{'conclusion':'success','started_at':later_start}, pub.STEP_UPLOAD:{'conclusion':'success'}}
     monkeypatch.setenv('GITHUB_REPOSITORY','owner/repo')
@@ -194,11 +201,11 @@ def test_recovery_rejects_newer_generation_even_if_queued_earlier(repository, mo
 def test_later_guard_skip_does_not_supersede_candidate(repository, monkeypatch):
     source, start = fake_source(repository.manifest)
     later_start = (datetime.fromisoformat(repository.manifest['generated_at']) + timedelta(seconds=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
-    later = {'id':101,'head_branch':'main','event':'schedule','status':'completed','updated_at':later_start,
+    later = {'id':101,'run_attempt':1,'head_branch':'main','event':'schedule','status':'completed','updated_at':later_start,
              'head_sha':repository.manifest['checkout_sha']}
     monkeypatch.setenv('GITHUB_REPOSITORY','owner/repo')
-    monkeypatch.setattr(pub, 'github_json', lambda endpoint, token: source if endpoint == '/actions/runs/100' else {'workflow_runs':[source, later]})
-    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token: ({pub.STEP_BUILD:{'conclusion':'success','started_at':start}, pub.STEP_UPLOAD:{'conclusion':'success'}} if run_id == '100' else {pub.STEP_BUILD:{'conclusion':'success','started_at':later_start}, pub.STEP_UPLOAD:{'conclusion':'skipped'}}))
+    monkeypatch.setattr(pub, 'github_json', lambda endpoint, token: source if endpoint == '/actions/runs/100/attempts/1' else {'workflow_runs':[source, later]})
+    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token, attempt=None: ({pub.STEP_BUILD:{'conclusion':'success','started_at':start}, pub.STEP_UPLOAD:{'conclusion':'success'}} if run_id == '100' else {pub.STEP_BUILD:{'conclusion':'success','started_at':later_start}, pub.STEP_UPLOAD:{'conclusion':'skipped'}, pub.STEP_CAPTURE:{'conclusion':'skipped'}}))
     pub.verify_source_and_supersession(repository.manifest, token='x', current_run='200', recovery=True)
 
 
@@ -216,7 +223,7 @@ def test_pending_uploaded_candidate_blocks_scheduled_reacquisition(monkeypatch):
     recent = (now - timedelta(hours=1)).isoformat()
     prior = {'id':100,'run_attempt':1,'head_branch':'main','event':'schedule','status':'completed','updated_at':recent}
     monkeypatch.setattr(pub, 'workflow_runs', lambda name, token: iter([prior] if name.startswith('weekly_build') else []))
-    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token: {pub.STEP_UPLOAD:{'conclusion':'success'}, pub.STEP_PUBLISH:{'conclusion':'failure'}})
+    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token, attempt=None: {pub.STEP_UPLOAD:{'conclusion':'success'}, pub.STEP_PUBLISH:{'conclusion':'failure'}})
     with pytest.raises(pub.PublicationError, match='awaits publication'):
         pub.assert_no_pending_candidate(token='x', current_run='101', now=now)
 
@@ -225,9 +232,9 @@ def test_verified_recovery_clears_pending_candidate(monkeypatch):
     now = datetime.now(timezone.utc)
     prior = {'id':100,'run_attempt':1,'head_branch':'main','event':'schedule','status':'completed','updated_at':now.isoformat()}
     recovery = {'id':200,'head_branch':'main','event':'workflow_dispatch','status':'completed','conclusion':'success',
-                'head_sha':'a'*40,'display_title':'Weekly options recovery 100:1'}
+                'head_sha':'a'*40,'display_title':'Weekly options recovery 100:1:10001'}
     monkeypatch.setattr(pub, 'workflow_runs', lambda name, token: iter([prior] if name.startswith('weekly_build') else [recovery]))
-    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token: ({pub.STEP_UPLOAD:{'conclusion':'success'}, pub.STEP_PUBLISH:{'conclusion':'failure'}} if run_id == '100' else {pub.STEP_RECOVER:{'conclusion':'success'}}))
+    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token, attempt=None: ({pub.STEP_UPLOAD:{'conclusion':'success'}, pub.STEP_PUBLISH:{'conclusion':'failure'}} if run_id == '100' else {pub.STEP_RECOVER:{'conclusion':'success'}}))
     monkeypatch.setattr(pub, 'git', lambda *a, **k: SimpleNamespace(returncode=0))
     pub.assert_no_pending_candidate(token='x', current_run='101', now=now)
 
@@ -237,14 +244,16 @@ def test_registry_mark_only_after_verified_publish(monkeypatch, tmp_path):
     monkeypatch.setattr(pub, 'refresh_main', lambda: events.append('fetched'))
     manifest={'run_id':'100','run_attempt':'1'}
     monkeypatch.setattr(pub, 'read_candidate', lambda *a: manifest)
-    monkeypatch.setattr(pub, 'verify_source_and_supersession', lambda *a, **kw: events.append('verified'))
+    monkeypatch.setattr(pub, 'verify_source_and_supersession', lambda *a, **kw: (events.append('verified') or {'id': 1}))
+    monkeypatch.setenv('SOURCE_ARTIFACT_ID','1')
     monkeypatch.setattr(pub, 'publish', lambda *a, **kw: (events.append('published') or ('a'*40, 'PUBLISHED')))
+    monkeypatch.setattr(pub, 'write_receipt', lambda *a: events.append('receipt'))
     monkeypatch.setattr(pub, 'mark_success', lambda *a: events.append('marked'))
     monkeypatch.setenv('GH_TOKEN','test')
     monkeypatch.setenv('GITHUB_RUN_ID','100')
     monkeypatch.setattr(pub.sys, 'argv', ['publish','publish','--directory',str(tmp_path)])
     pub.main()
-    assert events == ['fetched','verified','published','marked']
+    assert events == ['fetched','verified','published','receipt','marked']
 
 
 def test_ambiguous_push_response_rechecks_remote_without_duplicate_commit(repository, monkeypatch):
@@ -327,7 +336,7 @@ def test_unfinished_newer_acquisition_fails_closed(repository, monkeypatch):
     source, start = fake_source(repository.manifest)
     newer = {'id':101,'head_branch':'main','event':'schedule','status':'in_progress'}
     monkeypatch.setenv('GITHUB_REPOSITORY','owner/repo')
-    monkeypatch.setattr(pub, 'github_json', lambda endpoint, token: source if endpoint == '/actions/runs/100' else {'workflow_runs':[newer]})
+    monkeypatch.setattr(pub, 'github_json', lambda endpoint, token: source if endpoint == '/actions/runs/100/attempts/1' else {'workflow_runs':[newer]})
     monkeypatch.setattr(pub, 'run_jobs', lambda *args: {pub.STEP_BUILD:{'conclusion':'success','started_at':start},pub.STEP_UPLOAD:{'conclusion':'success'}})
     with pytest.raises(pub.PublicationError, match='active or ambiguous'):
         pub.verify_source_and_supersession(repository.manifest, token='x', current_run='200', recovery=True)
@@ -335,11 +344,11 @@ def test_unfinished_newer_acquisition_fails_closed(repository, monkeypatch):
 
 def test_unverified_later_run_or_missing_history_fails_closed(repository, monkeypatch):
     source, start = fake_source(repository.manifest)
-    later = {'id':101,'head_branch':'main','event':'schedule','status':'completed',
+    later = {'id':101,'run_attempt':1,'head_branch':'main','event':'schedule','status':'completed',
              'updated_at':(datetime.now(timezone.utc)+timedelta(minutes=1)).strftime('%Y-%m-%dT%H:%M:%SZ')}
     monkeypatch.setenv('GITHUB_REPOSITORY','owner/repo')
-    monkeypatch.setattr(pub, 'github_json', lambda endpoint, token: source if endpoint == '/actions/runs/100' else {'workflow_runs':[later]})
-    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token: ({pub.STEP_BUILD:{'conclusion':'success','started_at':start},pub.STEP_UPLOAD:{'conclusion':'success'}} if run_id == '100' else {}))
+    monkeypatch.setattr(pub, 'github_json', lambda endpoint, token: source if endpoint == '/actions/runs/100/attempts/1' else {'workflow_runs':[later]})
+    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token, attempt=None: ({pub.STEP_BUILD:{'conclusion':'success','started_at':start},pub.STEP_UPLOAD:{'conclusion':'success'}} if run_id == '100' else {}))
     with pytest.raises(pub.PublicationError, match='ordering'):
         pub.verify_source_and_supersession(repository.manifest, token='x', current_run='200', recovery=True)
 
@@ -348,8 +357,10 @@ def test_failed_registry_mark_leaves_publication_recoverable_without_claiming_su
     events=[]
     monkeypatch.setattr(pub, 'refresh_main', lambda: None)
     monkeypatch.setattr(pub, 'read_candidate', lambda *a: {'run_id':'100','run_attempt':'1'})
-    monkeypatch.setattr(pub, 'verify_source_and_supersession', lambda *a, **kw: None)
+    monkeypatch.setattr(pub, 'verify_source_and_supersession', lambda *a, **kw: {'id': 1})
+    monkeypatch.setenv('SOURCE_ARTIFACT_ID','1')
     monkeypatch.setattr(pub, 'publish', lambda *a, **kw: ('a'*40,'PUBLISHED'))
+    monkeypatch.setattr(pub, 'write_receipt', lambda *a: None)
     monkeypatch.setattr(pub, 'mark_success', lambda *a: (_ for _ in ()).throw(pub.PublicationError('marker unconfirmed')))
     monkeypatch.setenv('GH_TOKEN','test');monkeypatch.setenv('GITHUB_RUN_ID','100')
     monkeypatch.setattr(pub.sys,'argv',['publish','publish','--directory',str(tmp_path)])
@@ -362,8 +373,8 @@ def test_queued_same_group_acquisition_does_not_block_current_publish(repository
     source, start = fake_source(repository.manifest)
     queued = {'id':101,'head_branch':'main','event':'schedule','status':'queued'}
     monkeypatch.setenv('GITHUB_REPOSITORY','owner/repo')
-    monkeypatch.setattr(pub, 'github_json', lambda endpoint, token: source if endpoint == '/actions/runs/100' else {'workflow_runs':[queued]})
-    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token: {pub.STEP_BUILD:{'conclusion':'success','started_at':start}, pub.STEP_UPLOAD:{'conclusion':'success'}})
+    monkeypatch.setattr(pub, 'github_json', lambda endpoint, token: source if endpoint == '/actions/runs/100/attempts/1' else {'workflow_runs':[queued]})
+    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token, attempt=None: {pub.STEP_BUILD:{'conclusion':'success','started_at':start}, pub.STEP_UPLOAD:{'conclusion':'success'}})
     pub.verify_source_and_supersession(repository.manifest, token='x', current_run='100', recovery=False)
 
 
@@ -387,9 +398,9 @@ def test_pending_candidate_is_not_cleared_by_failed_or_wrong_recovery(monkeypatc
     now = datetime.now(timezone.utc)
     prior = {'id':100,'run_attempt':1,'head_branch':'main','event':'schedule','status':'completed','updated_at':now.isoformat()}
     wrong = {'id':200,'head_branch':'main','event':'workflow_dispatch','status':'completed','conclusion':'success',
-             'head_sha':'a'*40,'display_title':'Weekly options recovery 100:2'}
+             'head_sha':'a'*40,'display_title':'Weekly options recovery 100:2:10002'}
     monkeypatch.setattr(pub, 'workflow_runs', lambda name, token: iter([prior] if name.startswith('weekly_build') else [wrong]))
-    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token: ({pub.STEP_UPLOAD:{'conclusion':'success'}, pub.STEP_PUBLISH:{'conclusion':'failure'}} if run_id == '100' else {pub.STEP_RECOVER:{'conclusion':'success'}}))
+    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token, attempt=None: ({pub.STEP_UPLOAD:{'conclusion':'success'}, pub.STEP_PUBLISH:{'conclusion':'failure'}} if run_id == '100' else {pub.STEP_RECOVER:{'conclusion':'success'}}))
     monkeypatch.setattr(pub, 'git', lambda *a, **kw: SimpleNamespace(returncode=0))
     with pytest.raises(pub.PublicationError, match='awaits publication'):
         pub.assert_no_pending_candidate(token='x', current_run='101', now=now)
@@ -399,3 +410,176 @@ def test_insufficient_github_history_fails_closed(monkeypatch):
     monkeypatch.setattr(pub, 'github_json', lambda endpoint, token: {})
     with pytest.raises(pub.PublicationError, match='cannot verify prior candidates'):
         list(pub.workflow_runs('weekly_build_options_universe.yml', 'token'))
+
+
+@pytest.mark.parametrize('later_conclusion', ['skipped', 'failure', 'success'])
+def test_same_run_earlier_artifact_remains_pending_on_rerun(monkeypatch, later_conclusion):
+    now = datetime.now(timezone.utc)
+    run = {'id': 100, 'run_attempt': 2, 'head_branch': 'main', 'event': 'workflow_dispatch',
+           'status': 'completed', 'updated_at': now.isoformat()}
+    monkeypatch.setattr(pub, 'workflow_runs', lambda name, token: iter([run] if name.startswith('weekly_build') else []))
+    def jobs(run_id, token, attempt=None):
+        if attempt == '1':
+            return {pub.STEP_UPLOAD: {'conclusion': 'success'}, pub.STEP_PUBLISH: {'conclusion': 'failure'}}
+        return {pub.STEP_BUILD: {'conclusion': later_conclusion}, pub.STEP_UPLOAD: {'conclusion': 'skipped'}}
+    monkeypatch.setattr(pub, 'run_jobs', jobs)
+    with pytest.raises(pub.PublicationError, match='awaits publication'):
+        pub.assert_no_pending_candidate(token='x', current_run='101', now=now)
+
+
+def test_running_same_run_rerun_checks_earlier_attempt(monkeypatch):
+    now = datetime.now(timezone.utc)
+    run = {'id': 100, 'run_attempt': 2, 'head_branch': 'main', 'event': 'workflow_dispatch',
+           'status': 'in_progress', 'updated_at': now.isoformat()}
+    monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '2')
+    monkeypatch.setattr(pub, 'workflow_runs', lambda name, token: iter([run] if name.startswith('weekly_build') else []))
+    def jobs(run_id, token, attempt=None):
+        assert attempt == '1'
+        return {pub.STEP_UPLOAD: {'conclusion': 'success'}, pub.STEP_PUBLISH: {'conclusion': 'failure'}}
+    monkeypatch.setattr(pub, 'run_jobs', jobs)
+    with pytest.raises(pub.PublicationError, match='awaits publication'):
+        pub.assert_no_pending_candidate(token='x', current_run='100', now=now)
+
+
+@pytest.mark.parametrize('later_conclusion', ['skipped', 'failure', 'success'])
+def test_recover_earlier_attempt_after_non_generating_rerun(repository, monkeypatch, later_conclusion):
+    source, start = fake_source(repository.manifest)
+    later_start = (datetime.fromisoformat(repository.manifest['generated_at']) + timedelta(minutes=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    rerun = source | {'run_attempt': 2, 'updated_at': later_start}
+    monkeypatch.setenv('GITHUB_REPOSITORY', 'owner/repo')
+    monkeypatch.setattr(pub, 'github_json', lambda endpoint, token: source if '/attempts/1' in endpoint else {'workflow_runs': [rerun]})
+    def jobs(run_id, token, attempt=None):
+        if attempt == '1':
+            return {pub.STEP_BUILD: {'conclusion': 'success', 'started_at': start}, pub.STEP_UPLOAD: {'conclusion': 'success'}}
+        return {pub.STEP_BUILD: {'conclusion': later_conclusion, 'started_at': later_start}, pub.STEP_UPLOAD: {'conclusion': 'skipped'}, pub.STEP_CAPTURE: {'conclusion': 'skipped'}}
+    monkeypatch.setattr(pub, 'run_jobs', jobs)
+    assert pub.verify_source_and_supersession(repository.manifest, token='x', current_run='200', recovery=True)['id'] == 10001
+
+
+def test_newer_attempt_candidate_supersedes_earlier(repository, monkeypatch):
+    source, start = fake_source(repository.manifest)
+    later_start = (datetime.fromisoformat(repository.manifest['generated_at']) + timedelta(minutes=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    rerun = source | {'run_attempt': 2, 'updated_at': later_start}
+    monkeypatch.setenv('GITHUB_REPOSITORY', 'owner/repo')
+    monkeypatch.setattr(pub, 'github_json', lambda endpoint, token: source if '/attempts/1' in endpoint else {'workflow_runs': [rerun]})
+    monkeypatch.setattr(pub, 'run_jobs', lambda run_id, token, attempt=None: {
+        pub.STEP_BUILD: {'conclusion': 'success', 'started_at': start if attempt == '1' else later_start},
+        pub.STEP_UPLOAD: {'conclusion': 'success'}})
+    with pytest.raises(pub.PublicationError, match='newer acquisition'):
+        pub.verify_source_and_supersession(repository.manifest, token='x', current_run='200', recovery=True)
+
+
+def test_receipt_prevents_reacquisition_even_if_shared_registry_loses_marker(repository, monkeypatch):
+    from core import guard
+    import pandas as pd
+    receipt = repository.tmp / 'receipt.json'
+    monkeypatch.setattr(pub, 'receipt_path', lambda: receipt)
+    commit, _ = pub.publish(repository.candidate, repository.manifest)
+    artifact = {'id': 10001, 'name': 'weekly-options-candidate-100-1'}
+    pub.write_receipt(repository.manifest, artifact, commit)
+    registry = repository.tmp / 'execution_registry.parquet'
+    pd.DataFrame([{'job': 'weekly_build_options_universe', 'last_execution': '2000-01-01T00:00:00Z'}]).to_parquet(registry)
+    monkeypatch.setattr(guard, '_execution_registry_path', lambda: registry)
+    assert pub.recently_published()
+    # A retry after an unrelated commit must retain the original receipt.
+    advance(repository)
+    second, status = pub.publish(repository.candidate, repository.manifest)
+    assert status == 'ALREADY_PUBLISHED'
+    original = receipt.read_bytes()
+    pub.write_receipt(repository.manifest, artifact, second)
+    assert receipt.read_bytes() == original
+    assert pub.recently_published()
+
+
+def test_receipt_requires_actual_current_files(repository, monkeypatch):
+    monkeypatch.setattr(pub, 'receipt_path', lambda: repository.tmp / 'receipt.json')
+    commit, _ = pub.publish(repository.candidate, repository.manifest)
+    pub.write_receipt(repository.manifest, {'id': 10001, 'name': 'weekly-options-candidate-100-1'}, commit)
+    advance(repository, path=pub.TARGETS[0], text='symbol|name\nOTHER|other\n')
+    with pytest.raises(pub.PublicationError, match='does not match'):
+        pub.recently_published()
+
+
+def test_receipt_write_race_does_not_overwrite_newer_candidate(repository, monkeypatch):
+    from core import storage
+    path = repository.tmp / 'receipt.json'
+    monkeypatch.setattr(pub, 'receipt_path', lambda: path)
+    commit, _ = pub.publish(repository.candidate, repository.manifest)
+    original = storage.compare_and_swap_bytes
+    calls = []
+    def race(path, revision, data, **kwargs):
+        if not calls:
+            calls.append(True)
+            newer = json.loads(data)
+            newer['generated_at'] = (datetime.fromisoformat(newer['generated_at']) + timedelta(minutes=1)).isoformat()
+            path.write_text(json.dumps(newer))
+            raise storage.StoragePreconditionFailed('race')
+        return original(path, revision, data, **kwargs)
+    monkeypatch.setattr(storage, 'compare_and_swap_bytes', race)
+    with pytest.raises(pub.PublicationError, match='newer'):
+        pub.write_receipt(repository.manifest, {'id': 10001, 'name': 'candidate'}, commit)
+    assert len(calls) == 1
+
+
+def test_receipt_failure_does_not_mark_registry(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(pub, 'refresh_main', lambda: None)
+    monkeypatch.setattr(pub, 'read_candidate', lambda *a: {'run_id': '100', 'run_attempt': '1'})
+    monkeypatch.setattr(pub, 'verify_source_and_supersession', lambda *a, **kw: {'id': 1})
+    monkeypatch.setenv('SOURCE_ARTIFACT_ID','1')
+    monkeypatch.setattr(pub, 'publish', lambda *a: ('a' * 40, 'PUBLISHED'))
+    monkeypatch.setattr(pub, 'write_receipt', lambda *a: (_ for _ in ()).throw(pub.PublicationError('receipt failed')))
+    monkeypatch.setattr(pub, 'mark_success', lambda *a: calls.append('marked'))
+    monkeypatch.setenv('GH_TOKEN', 'test'); monkeypatch.setenv('GITHUB_RUN_ID', '100')
+    monkeypatch.setattr(pub.sys, 'argv', ['publish', 'publish', '--directory', str(tmp_path)])
+    with pytest.raises(SystemExit): pub.main()
+    assert not calls
+
+
+def test_artifact_api_paginates_and_uses_immutable_id(monkeypatch):
+    # Undo the default fake to exercise the real API parsing without network calls.
+    monkeypatch.undo()
+    real = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(real)
+    requested = []
+    def api(endpoint, token):
+        requested.append(endpoint)
+        if endpoint.endswith('&page=1'):
+            return {'artifacts': [{'name': f'other-{n}', 'id': n, 'expired': False} for n in range(100)]}
+        return {'artifacts': [{'name': 'weekly-options-candidate-100-1', 'id': 12345, 'expired': False}]}
+    monkeypatch.setattr(real, 'github_json', api)
+    assert real.artifact_identity('100', '1', 'token')['id'] == 12345
+    assert len(requested) == 2
+
+
+def test_wrong_artifact_id_never_publishes(monkeypatch, tmp_path):
+    monkeypatch.setattr(pub, 'refresh_main', lambda: None)
+    monkeypatch.setattr(pub, 'read_candidate', lambda *a: {'run_id': '100', 'run_attempt': '1'})
+    monkeypatch.setattr(pub, 'verify_source_and_supersession', lambda *a, **k: {'id': 123})
+    monkeypatch.setattr(pub, 'publish', lambda *a: pytest.fail('must not publish'))
+    monkeypatch.setenv('GH_TOKEN', 'test'); monkeypatch.setenv('GITHUB_RUN_ID', '100')
+    monkeypatch.setenv('SOURCE_ARTIFACT_ID', '456')
+    monkeypatch.setattr(pub.sys, 'argv', ['publish', 'publish', '--directory', str(tmp_path)])
+    with pytest.raises(SystemExit): pub.main()
+
+
+def test_publication_ci_executes_pytest():
+    ci = yaml.load((ROOT / '.github/workflows/dev.yml').read_text(), Loader=yaml.BaseLoader)
+    steps = ci['jobs']['ci']['steps']
+    assert any('pytest' in step.get('run', '') and 'test_weekly_options_publication.py' in step.get('run', '') for step in steps)
+
+
+def test_newer_successful_build_with_failed_capture_blocks_old_recovery(repository, monkeypatch):
+    source, start = fake_source(repository.manifest)
+    later_start = (datetime.fromisoformat(repository.manifest['generated_at']) + timedelta(minutes=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    later = source | {'id': 101, 'updated_at': later_start}
+    monkeypatch.setenv('GITHUB_REPOSITORY', 'owner/repo')
+    monkeypatch.setattr(pub, 'github_json', lambda endpoint, token: source if '/attempts/1' in endpoint else {'workflow_runs': [later]})
+    def jobs(run_id, token, attempt=None):
+        if run_id == '100':
+            return {pub.STEP_BUILD: {'conclusion': 'success', 'started_at': start}, pub.STEP_UPLOAD: {'conclusion': 'success'}}
+        return {pub.STEP_BUILD: {'conclusion': 'success', 'started_at': later_start},
+                pub.STEP_CAPTURE: {'conclusion': 'failure'}, pub.STEP_UPLOAD: {'conclusion': 'skipped'}}
+    monkeypatch.setattr(pub, 'run_jobs', jobs)
+    with pytest.raises(pub.PublicationError, match='newer acquisition'):
+        pub.verify_source_and_supersession(repository.manifest, token='x', current_run='200', recovery=True)
